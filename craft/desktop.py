@@ -1,4 +1,4 @@
-"""仅在玩家选定的空白制卡面板上执行一张方案，绝不点击制成。"""
+"""前台窗口检查与单张摆放。制成只由独立的精通队列触发。"""
 
 import ctypes as ct
 import time
@@ -97,6 +97,9 @@ class Player:
             or (230 < x < 1070 and 42 < y < 548)
         ):
             raise ValueError("不在可操作范围")
+        self._press(x, y, t)
+
+    def _press(self, x, y, t):
         self.move(x, y)
         self.guard()
         self.u.mouse_event(2, 0, 0, 0, 0)
@@ -126,8 +129,7 @@ class Player:
             self.u.mouse_event(4, 0, 0, 0, 0)
         self.wait(0.35)
 
-    def run(self, i, plan, center, high=False, inspect=False):
-        moves = targets(i, plan, center)
+    def align(self, i, center):
         im = self.capture()
         if board_score(im, i, center) < 0.75 and tuple(center) != (640, 360):
             check_board(im, i, (640, 360))
@@ -145,8 +147,14 @@ class Player:
                 for u in range(-10, 11, 2)
                 for v in range(-10, 11, 2)
             )
-            moves = targets(i, plan, center)
         check_board(im, i, center)
+        return center
+
+    def run(self, i, plan, center, high=False, inspect=False):
+        targets(i, plan, center)
+        center = self.align(i, center)
+        moves = targets(i, plan, center)
+        im = self.capture()
         pages = [page(im)]
         if not any(pages[0]):
             raise ValueError("无法识别粒子栏")
@@ -210,4 +218,4 @@ class Player:
                 raise InterruptedError("未检测到落子，已停止")
             prev = j
             self.log(f"{step}/{len(order)}  {key}")
-        self.log("摆放结束，请在游戏里核对条件、颜色与特性，手动制成。")
+        self.log("摆放结束")

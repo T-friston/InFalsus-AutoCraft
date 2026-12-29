@@ -1,18 +1,13 @@
-import os
-import tkinter as tk
+from PySide6.QtWidgets import QApplication
 
-from craft.studio import Studio
+from craft.workbench import Studio
 
 
 def main():
-    if os.name == "nt":
-        import ctypes
-
-        ctypes.windll.user32.SetProcessDPIAware()
-    root = tk.Tk()
-    root.tk.call("tk", "scaling", 1.33)
-    Studio(root)
-    root.mainloop()
+    app = QApplication([])
+    win = Studio()
+    win.show()
+    app.exec()
 
 
 if __name__ == "__main__":

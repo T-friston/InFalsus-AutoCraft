@@ -1,0 +1,1323 @@
+"""拼豆工坊桌面端。三个工作区共享同一个游戏连接与草稿。"""
+
+import ctypes
+import json
+import os
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+
+from PySide6.QtCore import QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QKeySequence, QShortcut
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QPushButton,
+    QScrollArea,
+    QSpinBox,
+    QStackedWidget,
+    QStyle,
+    QStyledItemDelegate,
+    QStyleOptionViewItem,
+    QTableWidget,
+    QTableWidgetItem,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .automatic import QueuePlayer, planned
+from .board import INK, Board, Guide, symbol, tile_icon
+from .desktop import Player, targets
+from .model import (
+    BOARDS,
+    COLORS,
+    DATA,
+    NAMES,
+    SHAPES,
+    TASKS,
+    describe,
+    evaluate,
+    index,
+    levels,
+    load_plan,
+    needs,
+    passes,
+    read_progress,
+    route,
+    share,
+    shortage,
+    title,
+    validate,
+)
+from .planning import battle, cleanup, materials
+
+
+def layout(parent=None, h=False, pad=0, gap=10):
+    l = (QHBoxLayout if h else QVBoxLayout)(parent)
+    l.setContentsMargins(pad, pad, pad, pad)
+    l.setSpacing(gap)
+    return l
+
+
+def row(v, gap=8):
+    r = layout(h=True, gap=gap)
+    v.addLayout(r)
+    return r
+
+
+def widget(l, w, stretch=0):
+    l.addWidget(w, stretch)
+    return w
+
+
+def label(l, t="", style="", wrap=False):
+    w = QLabel(t)
+    w.setObjectName(style)
+    w.setWordWrap(wrap)
+    return widget(l, w)
+
+
+def button(l, t, fn, style="", icon=""):
+    w = QPushButton(t)
+    w.setObjectName(style)
+    w.setCursor(Qt.CursorShape.PointingHandCursor)
+    if icon:
+        w.setProperty("symbol", icon)
+        w.setIconSize(QSize(20, 20))
+    w.clicked.connect(lambda: fn())
+    return widget(l, w)
+
+
+def panel(l, stretch=1, pad=18):
+    w = widget(l, QWidget(), stretch)
+    w.setObjectName("panel")
+    return layout(w, pad=pad, gap=12)
+
+
+def spin(n=0, maximum=100000000):
+    s = QSpinBox()
+    s.setRange(0, maximum)
+    s.setValue(n)
+    s.setGroupSeparatorShown(True)
+    return s
+
+
+class Combo(QComboBox):
+    def paintEvent(self, event):
+        from PySide6.QtGui import QPainter, QPen
+
+        super().paintEvent(event)
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setPen(QPen(QColor("#8494ad"), 1.6))
+        x, y = self.width() - 15, self.height() // 2
+        p.drawLine(x - 4, y - 2, x, y + 2)
+        p.drawLine(x, y + 2, x + 4, y - 2)
+        p.end()
+
+
+def combo(l, items):
+    c = widget(l, Combo())
+    c.addItems(items)
+    return c
+
+
+def style(dark, scale):
+    bg, card, ink, muted, line, hover, sel, accent = (
+        (
+            "#15171c",
+            "#20232b",
+            "#eef1f8",
+            "#a3aec0",
+            "#343a46",
+            "#2b303c",
+            "#203856",
+            "#79b8ff",
+        )
+        if dark
+        else (
+            "#f2f5f9",
+            "#ffffff",
+            "#202939",
+            "#65748b",
+            "#dce3ed",
+            "#eef3f9",
+            "#e5f0ff",
+            "#1766ce",
+        )
+    )
+    return f"""
+    QWidget {{color:{ink}; font-family:'Microsoft YaHei UI'; font-size:{scale}px;}}
+    QMainWindow,QDialog,QWidget#base {{background:{bg};}}
+    QWidget#panel, QWidget#header {{background:{card};border:1px solid {line};border-radius:10px;}}
+    QWidget#header {{border-radius:0;border:0;border-bottom:1px solid {line};}}
+    QLabel {{background:transparent;}}
+    QLabel#title {{font-size:{scale + 4}px;font-weight:600;}}
+    QLabel#big {{font-size:{scale + 11}px;font-weight:600;}}
+    QLabel#muted {{color:{muted};font-size:{scale - 1}px;}}
+    QLabel#blue {{color:{accent};font-weight:600;}}
+    QLabel#tip {{color:{accent};background:{sel};padding:10px 12px;border-radius:7px;}}
+    QPushButton,QToolButton,QLineEdit,QComboBox,QSpinBox {{
+      background:{card};border:1px solid {line};border-radius:6px;padding:7px 11px;min-height:{scale + 5}px;}}
+    QComboBox::drop-down {{width:22px;border:0;}}
+    QComboBox {{padding-right:24px;}}
+    QComboBox QAbstractItemView {{background:{card};selection-background-color:{sel};selection-color:{ink};}}
+    QPushButton:hover,QToolButton:hover,QPushButton#flat:hover {{background:{hover};color:{accent};}}
+    QPushButton:checked,QToolButton:checked {{color:{accent};background:{sel};border:1px solid {accent};}}
+    QPushButton#flat {{background:transparent;border:0;padding:5px 8px;color:{muted};}}
+    QPushButton#nav {{background:transparent;border:0;border-bottom:3px solid transparent;border-radius:0;padding:9px 15px;color:{muted};font-size:{scale + 1}px;}}
+    QPushButton#nav:checked {{color:{accent};border-bottom:3px solid {accent};font-weight:600;}}
+    QPushButton#start {{color:white;background:#216fd7;border:none;min-height:32px;font-size:{scale + 2}px;font-weight:600;}}
+    QPushButton#start:hover {{background:#135fc2;}}
+    QPushButton:disabled {{color:{muted};background:{bg};}}
+    QLineEdit:focus,QSpinBox:focus {{border-color:{accent};}}
+    QListWidget,QPlainTextEdit,QTableWidget,QScrollArea {{background:transparent;border:0;outline:none;gridline-color:{line};}}
+    QListWidget::item {{padding:5px 6px;border:0;border-radius:5px;min-height:{scale + 15}px;}}
+    QListWidget::item:hover {{background:{hover};}}
+    QListWidget::item:selected {{color:{accent};background:{sel};}}
+    QListWidget::indicator,QCheckBox::indicator {{width:17px;height:17px;}}
+    QListWidget::indicator:unchecked {{border:1px solid #8da0bc;border-radius:4px;width:15px;height:15px;}}
+    QListWidget::indicator:checked {{border:1px solid {accent};border-radius:4px;width:15px;height:15px;background:{sel};}}
+    QCheckBox {{spacing:8px;}}
+    QHeaderView::section {{background:{hover};border:none;padding:8px;}}
+    QScrollBar:vertical {{background:transparent;width:9px;}}
+    QScrollBar::handle:vertical {{background:{line};border-radius:4px;min-height:30px;}}
+    QScrollBar::add-line:vertical,QScrollBar::sub-line:vertical {{height:0;}}
+    QScrollBar::add-page:vertical,QScrollBar::sub-page:vertical {{background:transparent;}}
+    QSplitter::handle {{background:transparent;}}
+    """
+
+
+class QueueDelegate(QStyledItemDelegate):
+    def paint(self, painter, option, idx):
+        super().paint(painter, option, idx)
+        opt = QStyleOptionViewItem(option)
+        self.initStyleOption(opt, idx)
+        if opt.checkState == Qt.CheckState.Checked:
+            box = opt.widget.style().subElementRect(
+                QStyle.SubElement.SE_ItemViewItemCheckIndicator, opt, opt.widget
+            )
+            painter.save()
+            painter.setPen(QColor("#4081e9"))
+            font = painter.font()
+            font.setBold(True)
+            font.setPixelSize(14)
+            painter.setFont(font)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, "✓")
+            painter.restore()
+
+
+class Studio(QMainWindow):
+    message = Signal(str)
+    finished = Signal(object)
+
+    def __init__(self, workspace=None):
+        super().__init__()
+        self.workspace = (
+            workspace
+            or Path(os.getenv("LOCALAPPDATA", Path.home()))
+            / "InFalsus-AutoCraft"
+            / "workbench.json"
+        )
+        self.order = list(route())
+        self.key = self.order[0]
+        self.chosen = set()
+        self.done = set()
+        self.file = None
+        self.drafts = {}
+        self.bookmarks = {}
+        self.history = {}
+        self.dark = False
+        self.scale = 16
+        self.stock = {}
+        self.focused = False
+        self.busy = False
+        self.stop = threading.Event()
+        self.guide = Guide()
+        self.guide.ended.connect(self.end)
+        self.restore()
+        self.setWindowTitle("拼豆工坊   ·   In Falsus AutoCraft")
+        self.setWindowIcon(symbol("logo", "#fff"))
+        self.setMinimumSize(1100, 690)
+        a = QApplication.primaryScreen().availableGeometry()
+        self.resize(min(1810, int(a.width() * 0.90)), min(1100, int(a.height() * 0.89)))
+        self.root = QWidget()
+        self.root.setObjectName("base")
+        self.setCentralWidget(self.root)
+        v = layout(self.root, gap=0)
+        self.header = widget(v, QWidget())
+        self.header.setObjectName("header")
+        top = layout(self.header, True, gap=6)
+        top.setContentsMargins(22, 0, 20, 0)
+        logo = label(top)
+        logo.setPixmap(symbol("logo", "#fff").pixmap(36, 36))
+        label(top, "拼豆工坊", "title")
+        top.addSpacing(28)
+        self.tabs = []
+        for i, (name, icon) in enumerate(
+            [("自动脚本", "check"), ("拼豆工坊", "grid"), ("游戏内辅助", "screen")]
+        ):
+            b = button(top, "  " + name, lambda i=i: self.tab(i), "nav", icon)
+            b.setCheckable(True)
+            b.setFixedHeight(62)
+            self.tabs.append(b)
+        top.addStretch()
+        self.connection = label(top, "", "muted")
+        top.addSpacing(10)
+        button(top, "A−", lambda: self.theme(-1), "flat").setToolTip("缩小文字")
+        button(top, "A+", lambda: self.theme(1), "flat").setToolTip("放大文字")
+        self.appearance = button(top, "", self.toggle, "flat", "moon")
+        self.stack = widget(v, QStackedWidget(), 1)
+        self.queue_page()
+        self.editor_page()
+        self.guide_page()
+        bottom = row(v)
+        bottom.setContentsMargins(22, 0, 24, 12)
+        self.status = label(bottom, "就绪", "muted")
+        bottom.addStretch()
+        self.count = label(bottom, "", "blue")
+        self.message.connect(self.log)
+        self.finished.connect(self.end)
+        for key, fn in [
+            ("F11", self.focus),
+            ("Ctrl+Z", self.undo),
+            ("Ctrl+Y", self.redo),
+            ("Escape", self.cancel),
+            ("Ctrl+S", self.save),
+        ]:
+            QShortcut(QKeySequence(key), self, activated=fn)
+        self.theme()
+        self.rebuild()
+        self.select(self.key)
+        self.tab(0)
+        self.ping()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.ping)
+        self.timer.start(1800)
+        self.log("已载入 42 张配方和 85 项精通。")
+        self.log("勾选任务可调整顺序，单击任务查看设置。")
+        if not self.done:
+            self.log("可读取游戏存档，跳过已经完成的精通。")
+
+    def restore(self):
+        path = (
+            self.workspace
+            if self.workspace.exists()
+            else self.workspace.with_name("drafts.json")
+        )
+        try:
+            if not path.exists() or path.stat().st_size > 500000:
+                return
+            d = json.loads(path.read_text(encoding="utf8"))
+            for field, target in [
+                ("drafts", self.drafts),
+                ("bookmarks", self.bookmarks),
+            ]:
+                for k, v in d[field].items():
+                    if k in TASKS:
+                        target[k] = validate(index(k), v)
+            self.chosen = set(d["queue"]) & TASKS.keys()
+            if d["key"] in TASKS:
+                self.key = d["key"]
+            if set(d.get("order", [])) == TASKS.keys() and len(d["order"]) == len(
+                TASKS
+            ):
+                self.order = d["order"]
+            self.dark = bool(d.get("dark"))
+            self.scale = max(14, min(20, int(d.get("scale", 16))))
+            self.stock = {
+                k: v
+                for k, v in d.get("stock", {}).items()
+                if k in SHAPES and type(v) == int and 0 <= v <= 9999
+            }
+        except (
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            KeyError,
+            RecursionError,
+        ):
+            return
+
+    def persist(self):
+        self.workspace.parent.mkdir(parents=True, exist_ok=True)
+        data = {
+            "key": self.key,
+            "queue": sorted(self.chosen),
+            "order": self.order,
+            "drafts": self.drafts,
+            "bookmarks": self.bookmarks,
+            "dark": self.dark,
+            "scale": self.scale,
+            "stock": self.stock,
+        }
+        tmp = self.workspace.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data), encoding="utf8")
+        tmp.replace(self.workspace)
+
+    def ping(self):
+        ok = os.name == "nt" and ctypes.windll.user32.FindWindowW(
+            "UnityWndClass", "In Falsus"
+        )
+        self.connection.setText("●  游戏已启动" if ok else "○  游戏未启动")
+
+    def page(self):
+        w = QWidget()
+        self.stack.addWidget(w)
+        return layout(w, True, 18, 15)
+
+    def toggle(self):
+        self.dark = not self.dark
+        self.theme()
+
+    def theme(self, diff=0):
+        self.scale = max(14, min(20, self.scale + diff))
+        self.appearance.setProperty("symbol", "sun" if self.dark else "moon")
+        self.appearance.setText("  浅色" if self.dark else "  深色")
+        self.setStyleSheet(style(self.dark, self.scale))
+        self.ink = "#b8c6d9" if self.dark else "#556786"
+        for b in self.findChildren(QPushButton):
+            if b.property("symbol"):
+                b.setIcon(
+                    symbol(
+                        b.property("symbol"),
+                        "#ffffff" if b.objectName() == "start" else self.ink,
+                    )
+                )
+        for b in self.findChildren(Board):
+            b.dark = self.dark
+            b.update()
+        self.rebuild()
+        self.palette()
+
+    def tab(self, i):
+        self.stack.setCurrentIndex(i)
+        for j, b in enumerate(self.tabs):
+            b.setChecked(j == i)
+        self.render()
+
+    def queue_page(self):
+        l = self.page()
+        left = panel(l, 32)
+        r = row(left)
+        label(r, "精通队列", "title")
+        r.addStretch()
+        button(r, "读取进度", self.read)
+        r = row(left)
+        self.search = widget(r, QLineEdit(), 1)
+        self.search.setPlaceholderText("搜索卡牌")
+        self.search.setClearButtonEnabled(True)
+        self.filter = combo(r, ["全部任务", "未完成", "可挑战", "已勾选", "已完成"])
+        self.list = widget(left, QListWidget(), 1)
+        self.list.setItemDelegate(QueueDelegate(self.list))
+        self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
+        self.list.setDefaultDropAction(Qt.DropAction.MoveAction)
+        self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.list.setSpacing(1)
+        self.list.model().rowsMoved.connect(self.moved)
+        self.list.currentItemChanged.connect(self.picked)
+        self.list.itemChanged.connect(self.checked)
+        self.search.textChanged.connect(self.rebuild)
+        self.filter.currentIndexChanged.connect(self.rebuild)
+        r = row(left, 2)
+        button(r, "全选", lambda: self.bulk(1), "flat")
+        button(r, "反选", lambda: self.bulk(2), "flat")
+        button(r, "清空", lambda: self.bulk(0), "flat")
+        r.addStretch()
+        button(r, "恢复顺序", self.reset_order, "flat")
+        self.runmode = combo(
+            left,
+            [
+                "全自动精通  ·  勾选队列",
+                "自动摆放  ·  当前参考方案",
+                "仅检查  ·  当前参考方案",
+            ],
+        )
+        self.runbutton = button(left, "开始任务", self.run_queue, "start", "play")
+        center = panel(l, 38)
+        r = row(center)
+        label(r, "任务设置", "title")
+        r.addStretch()
+        button(r, "去试拼", lambda: self.tab(1))
+        self.name = label(center, "", "big", True)
+        self.goal = label(center, "", "blue", True)
+        self.preview = widget(center, Board(), 1)
+        self.reward = label(center, "", "", True)
+        self.need = label(center, "", "muted", True)
+        self.verified = label(center, "", "muted", True)
+        self.instruction = label(center, "", "tip", True)
+        self.runmode.currentIndexChanged.connect(self.mode_changed)
+        self.mode_changed()
+        right = panel(l, 30)
+        r = row(right)
+        label(r, "运行日志", "title")
+        r.addStretch()
+        self.logs = QPlainTextEdit()
+        button(r, "清空", self.logs.clear, "flat")
+        self.logs.setReadOnly(True)
+        self.logs.document().setMaximumBlockCount(500)
+        widget(right, self.logs, 1)
+        self.suggested = label(right, "", "blue", True)
+        button(right, "定位下一项推荐精通", self.recommend)
+        button(right, "查看队列材料", lambda: self.inventory(True))
+
+    def mode_changed(self):
+        self.instruction.setText(
+            [
+                "从游戏「配方」列表开始。自动制成会消耗粒子，请提前留出卡位。",
+                "从对应空白棋盘开始，缩到最小。摆完后由你确认。",
+                "检查棋盘与粒子种类，可能平移或翻页，不制成。",
+            ][self.runmode.currentIndex()]
+        )
+
+    def moved(self, *args):
+        self.order = [
+            self.list.item(n).data(Qt.ItemDataRole.UserRole)
+            for n in range(self.list.count())
+        ]
+        self.log("已调整队列，启动时会检查前置技能。")
+
+    def reset_order(self):
+        self.order = list(route())
+        self.rebuild()
+
+    def picked(self, item, *args):
+        if item:
+            self.select(item.data(Qt.ItemDataRole.UserRole))
+
+    def checked(self, item):
+        k = item.data(Qt.ItemDataRole.UserRole)
+        if item.checkState() == Qt.CheckState.Checked:
+            self.chosen.add(k)
+        else:
+            self.chosen.discard(k)
+        self.counts()
+        if self.filter.currentIndex() == 3:
+            QTimer.singleShot(0, self.rebuild)
+
+    def bulk(self, v):
+        visible = {
+            self.list.item(j).data(Qt.ItemDataRole.UserRole)
+            for j in range(self.list.count())
+            if not self.list.item(j).isHidden()
+        }
+        if v == 1:
+            self.chosen |= visible - self.done
+        elif v == 2:
+            self.chosen ^= visible - self.done
+        else:
+            self.chosen.clear()
+        self.rebuild()
+
+    def counts(self):
+        self.count.setText(
+            f"精通   {len(self.done)} / 85      ·      已勾选   {len(self.chosen)}"
+        )
+
+    def rebuild(self, *args):
+        self.list.blockSignals(True)
+        self.list.clear()
+        query = self.search.text().strip().lower()
+        f = self.filter.currentIndex()
+        for k in self.order:
+            done = k in self.done
+            name = title(k)
+            it = QListWidgetItem(
+                symbol("drag", self.ink), name + ("   ✓" if done else "")
+            )
+            it.setData(Qt.ItemDataRole.UserRole, k)
+            it.setToolTip("拖动排序    " + describe(k))
+            it.setCheckState(
+                Qt.CheckState.Checked if k in self.chosen else Qt.CheckState.Unchecked
+            )
+            it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsDropEnabled)
+            self.list.addItem(it)
+            if done:
+                it.setForeground(QColor("#8795ab"))
+            ok = [
+                True,
+                not done,
+                not done and not any(shortage(needs(k), levels(index(k), self.done))),
+                k in self.chosen,
+                done,
+            ][f]
+            it.setHidden(
+                not ok or query not in (name + k + BOARDS[index(k)]["code"]).lower()
+            )
+            if self.key == k:
+                self.list.setCurrentItem(it)
+        self.list.blockSignals(False)
+        self.counts()
+
+    def recommend(self):
+        key = next(route(self.done), None)
+        if not key:
+            return self.log("已完成全部精通。")
+        self.search.clear()
+        self.filter.setCurrentIndex(0)
+        self.select(key)
+        self.rebuild()
+        self.list.scrollToItem(self.list.currentItem())
+
+    def read(self):
+        folder = Path.home() / "AppData/LocalLow/lowiro/infalsus"
+        files = list(folder.glob("*/release/savestate_V6.sav"))
+        path = (
+            files[0]
+            if len(files) == 1
+            else QFileDialog.getOpenFileName(
+                self, "选择游戏存档", str(folder), "savestate_V6.sav (savestate_V6.sav)"
+            )[0]
+        )
+        if not path:
+            return False
+        try:
+            self.done = read_progress(path)
+        except (ValueError, OSError) as exc:
+            self.log(str(exc))
+            return False
+        self.file = path
+        self.full.setChecked(False)
+        self.chosen -= self.done
+        self.rebuild()
+        self.render()
+        self.log(f"只读导入成功，已完成 {len(self.done)} 项精通。")
+        return True
+
+    def selector(self, l):
+        c = combo(l, [title(k) for k in self.default])
+        c.setMaxVisibleItems(16)
+        c.currentIndexChanged.connect(lambda i: self.select(self.default[i]))
+        return c
+
+    def editor_page(self):
+        self.default = list(route())
+        l = self.page()
+        v = layout(gap=12)
+        l.addLayout(v, 1)
+        r = row(v)
+        self.edselect = self.selector(r)
+        button(r, "撤销", self.undo)
+        button(r, "重做", self.redo)
+        button(r, "居中", lambda: self.board.home())
+        button(r, "清空", lambda: self.change([]))
+        r.addStretch()
+        button(r, "打开", self.load)
+        button(r, "保存", self.save)
+        self.focusbtn = button(r, "专注  F11", self.focus)
+        self.board = widget(v, Board(True), 1)
+        self.board.changed.connect(self.change)
+        self.board.trial.connect(self.trial)
+        self.trialinfo = label(v, "", "muted")
+        self.trialinfo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        r = row(v, 6)
+        r.addStretch()
+        self.colors = []
+        for c in COLORS:
+            b = button(r, NAMES[c], lambda c=c: self.choose(c + "1"))
+            b.setCheckable(True)
+            b.setFixedSize(38, 42)
+            self.colors.append(b)
+        r.addSpacing(10)
+        self.tiles = []
+        for n in range(1, 9):
+            b = widget(r, QToolButton())
+            b.setFixedSize(55, 55)
+            b.setIconSize(QSize(48, 40))
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _, n=n: self.choose(self.board.piece[0] + str(n)))
+            self.tiles.append(b)
+            QShortcut(
+                QKeySequence(str(n)),
+                self,
+                activated=lambda n=n: (
+                    self.choose(self.board.piece[0] + str(n))
+                    if self.stack.currentIndex() == 1
+                    else None
+                ),
+            )
+        r.addStretch()
+        self.right = widget(l, QScrollArea())
+        self.right.setWidgetResizable(True)
+        self.right.setFixedWidth(315)
+        w = QWidget()
+        w.setObjectName("panel")
+        self.right.setWidget(w)
+        v = layout(w, pad=16, gap=12)
+        label(v, "制卡预览", "title")
+        self.score = label(v, "", "blue", True)
+        self.stats = label(v, "", "", True)
+        self.full = widget(v, QCheckBox("模拟满技能"))
+        self.full.setChecked(True)
+        self.full.toggled.connect(self.render)
+        self.editor_goal = label(v, "", "tip", True)
+        r = row(v)
+        button(r, "提示一颗", self.hint)
+        button(r, "参考摆法", self.answer)
+        self.extra = button(
+            v, "载入进阶方案", lambda: self.change(DATA["extras"][str(self.i)])
+        )
+        self.resources = label(v, "", "muted", True)
+        button(v, "核对所需粒子", lambda: self.inventory(False))
+        r = row(v)
+        button(r, "记住摆法", self.bookmark)
+        button(r, "交换", self.swap)
+        self.diff = label(v, "", "muted", True)
+        v.addStretch()
+        button(v, "用此方案去游戏内辅助", self.use_draft, "start")
+
+    def focus(self):
+        if self.stack.currentIndex() != 1:
+            return
+        self.focused = not self.focused
+        self.right.setVisible(not self.focused)
+        self.header.setVisible(not self.focused)
+        self.focusbtn.setText("退出专注  F11" if self.focused else "专注  F11")
+
+    def choose(self, k):
+        self.board.piece = k
+        self.board.hint = None
+        self.board.update()
+        self.palette()
+
+    def palette(self):
+        c = self.board.piece[0]
+        for code, b in zip(COLORS, self.colors):
+            b.setChecked(c == code)
+            b.setStyleSheet(
+                f"QPushButton {{padding:0;border:1px solid {INK[code]}; color:{INK[code]};font-weight:600;}} QPushButton:checked {{background:{INK[code]};color:white;}}"
+            )
+        for n, b in enumerate(self.tiles, 1):
+            k = c + str(n)
+            b.setToolTip(f"{NAMES[c]}色 {n} 号    快捷键 {n}")
+            b.setIcon(tile_icon(k))
+            b.setChecked(k == self.board.piece)
+            b.setStyleSheet(
+                f"QToolButton {{ padding:0; }} QToolButton:checked {{border:2px solid {INK[c]};}}"
+            )
+
+    def select(self, k):
+        self.key = k
+        self.i = index(k)
+        for c in [self.edselect, self.hudselect]:
+            c.blockSignals(True)
+            c.setCurrentIndex(self.default.index(k))
+            c.blockSignals(False)
+        self.list.blockSignals(True)
+        self.list.setCurrentRow(self.order.index(k))
+        self.list.blockSignals(False)
+        self.board.home()
+        self.choose(BOARDS[self.i]["color"] + "1")
+        self.render()
+
+    @property
+    def plan(self):
+        return self.drafts.get(self.key, [])
+
+    def change(self, plan):
+        plan = validate(self.i, plan)
+        if self.plan == plan:
+            return
+        back, forward = self.history.setdefault(self.key, ([], []))
+        back.append(self.plan)
+        forward.clear()
+        self.drafts[self.key] = plan
+        self.render()
+
+    def transfer(self, reverse=False):
+        if self.stack.currentIndex() != 1:
+            return
+        a, b = self.history.setdefault(self.key, ([], []))
+        if reverse:
+            a, b = b, a
+        if a:
+            b.append(self.plan)
+            self.drafts[self.key] = a.pop()
+            self.render()
+
+    def undo(self):
+        self.transfer()
+
+    def redo(self):
+        self.transfer(True)
+
+    def hint(self):
+        left = Counter(map(tuple, TASKS[self.key]["plan"])) - Counter(self.plan)
+        if not left:
+            return self.log("参考方案已放完。")
+        m = next(iter(left))
+        self.choose(m[0])
+        self.board.hint = m
+        self.board.update()
+        self.log("白点是落点，参考提示不会重算你自己的摆法。")
+
+    def answer(self):
+        self.change(TASKS[self.key]["plan"])
+
+    def bookmark(self):
+        self.bookmarks[self.key] = self.plan.copy()
+        self.render()
+
+    def swap(self):
+        if self.key not in self.bookmarks:
+            return self.log("先记住一个摆法。")
+        other = self.bookmarks[self.key]
+        self.bookmarks[self.key] = self.plan.copy()
+        self.change(other)
+
+    def save(self):
+        if self.stack.currentIndex() != 1:
+            return
+        path = QFileDialog.getSaveFileName(
+            self, "保存方案", title(self.key) + ".json", "方案 (*.json)"
+        )[0]
+        if path:
+            try:
+                Path(path).write_text(share(self.i, self.plan), encoding="utf8")
+            except OSError as ex:
+                self.log(str(ex))
+
+    def load(self):
+        path = QFileDialog.getOpenFileName(self, "打开方案", "", "方案 (*.json)")[0]
+        if path:
+            try:
+                with open(path, encoding="utf-8-sig") as f:
+                    i, plan = load_plan(f.read(16001))
+                self.select(
+                    next(
+                        (
+                            k
+                            for k in self.default
+                            if index(k) == i
+                            and list(map(tuple, TASKS[k]["plan"])) == plan
+                        ),
+                        f"{i}.1",
+                    )
+                )
+                self.change(plan)
+            except (OSError, ValueError, TypeError, RecursionError) as ex:
+                self.log(str(ex))
+
+    def trial(self, m):
+        text = "左键放置   ·   右键移除   ·   滚轮缩放   ·   中键平移   ·   数字 1 至 8 选形状"
+        if m:
+            stats, need, _ = evaluate(self.i, [*self.plan, m])
+            text = (
+                "试放   "
+                + "    ".join(
+                    f"{t} {stats[k] - self.current[k]:+}"
+                    for k, t in [("atk", "攻击"), ("def", "防御"), ("slots", "特性槽")]
+                )
+                + f"    惩罚 {sum(shortage(need, self.cap))}"
+            )
+            for coords, bonus in BOARDS[self.i]["zones"]:
+                if list(m[1:]) in coords:
+                    names = {
+                        "atk": "攻击",
+                        "def": "防御",
+                        "slots": "槽",
+                        "left": "左",
+                        "right": "右",
+                        "forgive_discomfort": "乖离抵消",
+                        "type_change": "变色",
+                        "COST_reduce_iota_limit": "减少上限",
+                    }
+                    text += "     区域   " + "  ".join(
+                        f"{names.get(k, k)} +{v}" for k, v in bonus.items() if v
+                    )
+                    break
+        self.trialinfo.setText(text)
+
+    def render(self, *args):
+        if not hasattr(self, "count"):
+            return
+        t = TASKS[self.key]
+        self.preview.load(self.i, t["plan"])
+        self.name.setText(title(self.key))
+        self.goal.setText("零惩罚    " + describe(self.key))
+        self.reward.setText(
+            "奖励    " + "、".join(f"{k} +{v}" for k, v in t["reward"].items())
+        )
+        n = needs(self.key)
+        self.need.setText(
+            f"粒子额度 {n[0]}     超界 {n[1]}     重叠 {n[2]}     乖离 {n[3]}"
+        )
+        self.verified.setText(
+            ("旧脚本有过关记录" if t["recorded"] else "仅离线验证")
+            + "   ·   "
+            + (
+                "已完成"
+                if self.key in self.done
+                else "前置技能不足"
+                if any(shortage(n, levels(self.i, self.done)))
+                else "预计可挑战"
+            )
+        )
+        k = next(route(self.done), None)
+        suggestion = "推荐下一项    " + title(k) if k else "全部精通已完成"
+        self.suggested.setText(suggestion)
+        self.nextlabel.setText(suggestion)
+        self.counts()
+        self.board.load(self.i, self.plan)
+        self.hudboard.load(self.i, self.active_plan())
+        self.extra.setVisible(str(self.i) in DATA["extras"])
+        stats, req, active = evaluate(self.i, self.plan)
+        self.current = stats
+        self.cap = levels(self.i, TASKS if self.full.isChecked() else self.done)
+        bad = shortage(req, self.cap)
+        self.score.setText(
+            f"攻击  {stats['atk']:,}     防御  {stats['def']:,}     槽  {stats['slots']}"
+        )
+        self.stats.setText(
+            f"粒子  {len(self.plan)} / {self.cap[0]}       范围  ← {stats['left']}    {stats['right']} →\n超载 {bad[0]}   超界 {bad[1]}   重叠 {bad[2]}   乖离 {bad[3]}"
+        )
+        ok = active and not any(bad) and passes(self.key, stats)
+        self.editor_goal.setText(
+            ("预计达标" if ok else "精通目标 · 零惩罚") + "\n" + describe(self.key)
+        )
+        counts = Counter(m[0] for m in self.plan)
+        self.resources.setText(
+            "   ".join(f"{NAMES[k[0]]}{k[1]} × {v}" for k, v in sorted(counts.items()))
+            or "选一颗粒子，悬停查看增益。"
+        )
+        text = "记住摆法后，继续拼可对比变化。"
+        if self.key in self.bookmarks:
+            old, oldneed, _ = evaluate(self.i, self.bookmarks[self.key])
+            text = (
+                "相较已记住的方案\n"
+                + "   ".join(
+                    f"{t}{stats[k] - old[k]:+}"
+                    for k, t in [
+                        ("atk", "攻"),
+                        ("def", "防"),
+                        ("slots", "槽"),
+                        ("count", "粒子"),
+                    ]
+                )
+                + f"  惩罚{sum(bad) - sum(shortage(oldneed, self.cap)):+}"
+            )
+        self.diff.setText(text)
+        self.trial(None)
+
+    def use_draft(self):
+        self.source.setCurrentIndex(1)
+        self.tab(2)
+
+    def active_plan(self):
+        return self.plan if self.source.currentIndex() == 1 else TASKS[self.key]["plan"]
+
+    def guide_page(self):
+        l = self.page()
+        guide = panel(l, 55)
+        r = row(guide)
+        label(r, "拼豆浮窗", "title")
+        r.addStretch()
+        button(r, "读取进度", self.read)
+        button(r, "推荐下一项", self.recommend)
+        self.nextlabel = label(guide, "", "blue", True)
+        r = row(guide)
+        self.hudselect = self.selector(r)
+        self.source = combo(r, ["精通参考摆法", "工坊当前草稿"])
+        self.source.currentIndexChanged.connect(self.render)
+        self.hudboard = widget(guide, Board(), 1)
+        label(
+            guide,
+            "进入对应的空白制成面板，缩至最小。启动后 5 秒内切回游戏。浮窗会对齐棋盘，鼠标可穿透。",
+            "muted",
+            True,
+        )
+        label(guide, "F6 上一步     F7 下一步     F8 全图     Esc 退出", "tip", True)
+        self.high = widget(guide, QCheckBox("单张摆放或制成时优先使用最高效能"))
+        r = row(guide)
+        self.overlaybtn = button(
+            r, "开启游戏浮窗", lambda: self.run_one("浮窗"), "start"
+        )
+        button(r, "自动摆放此方案", lambda: self.run_one("摆放"))
+        button(r, "自动制成", lambda: self.run_one("制成"))
+        right = panel(l, 45)
+        label(right, "战前估算", "title")
+        label(right, "普通对战  ·  使用选卡后双方的有效攻防合计。", "muted", True)
+        grid = QGridLayout()
+        grid.setSpacing(12)
+        right.addLayout(grid)
+        self.fields = []
+        for i, t in enumerate(
+            [
+                "我方攻击",
+                "我方防御",
+                "对方攻击",
+                "对方防御",
+                "总音符数",
+                "预计 NEAR",
+                "预计 BREAK",
+            ]
+        ):
+            a, b = divmod(i, 2)
+            grid.addWidget(QLabel(t), a * 2, b)
+            s = spin()
+            self.fields.append(s)
+            grid.addWidget(s, a * 2 + 1, b)
+            s.valueChanged.connect(self.calculate)
+        self.result = label(
+            right, "输入双方攻防和总音符数，估算可承受的 BREAK 数。", "tip", True
+        )
+        label(
+            right,
+            "按五段均分、每段约八成共鸣估算。忽略双方技能、回复和额外伤害。结果不能保证通关，进度条模式不适用。",
+            "muted",
+            True,
+        )
+        right.addStretch()
+
+    def calculate(self):
+        try:
+            z = battle(*(f.value() for f in self.fields))
+        except ValueError:
+            self.result.setText("请填入正数攻防及音符数，判定数合计不能超过总音符。")
+            return
+        text = (
+            "即使零 BREAK 也会耗尽精神力"
+            if z["limit"] < 0
+            else f"生存上限   {z['limit']} 个 BREAK"
+        )
+        text += "\n" + (
+            "按均匀共鸣估算，输出或生存不足"
+            if z["cap"] < 0
+            else f"兼顾击败对方，估计最多 {z['cap']} 个 BREAK"
+        )
+        text += f"\n预计输出 {z['estimate']:,.0f}  ·  不计共鸣 {z['base']:,.0f}"
+        text += "\n" + (
+            f"按均匀失误，约在第 {z['phase']} 段耗尽"
+            if z["phase"]
+            else f"预计剩余精神力 {z['left']:,.1f}"
+        )
+        self.result.setText(text)
+
+    def preview_cleanup(self, dialog, need):
+        tool = QDialog(dialog)
+        tool.setWindowTitle("冗余粒子清理预览")
+        tool.resize(620, 510)
+        v = layout(tool, pad=18)
+        label(
+            v,
+            "按效能从低到高，同效能先清理余量多的种类。保留所选需求，跳过 7、8 号和效能 ≥ 750 的粒子。仅预览，不在游戏里删除。",
+            "muted",
+            True,
+        )
+        r = row(v)
+        label(r, "想清理")
+        limit = widget(r, spin(50, 9999))
+        label(r, "每种另留")
+        keep = widget(r, spin(10, 9999))
+        label(v, "输入已知的低效能库存，每行写种类、效能、颗数。")
+        raw = widget(v, QPlainTextEdit(), 1)
+        raw.setPlaceholderText("红1  120  35\n绿3  220  12")
+        result = widget(v, QPlainTextEdit(), 1)
+        result.setReadOnly(True)
+
+        def plan():
+            buckets = {}
+            try:
+                for line in raw.toPlainText().splitlines():
+                    if not line.strip():
+                        continue
+                    k, a, b = line.split()
+                    k = k.translate(str.maketrans("红黄绿蓝紫", COLORS))
+                    a, b = int(a), int(b)
+                    if (
+                        k not in SHAPES
+                        or not 0 < a < 1000
+                        or not 0 < b <= 9999
+                        or sum(map(len, buckets.values())) + b > 9999
+                    ):
+                        raise ValueError
+                    buckets.setdefault(k, []).extend([a] * b)
+                for k, values in buckets.items():
+                    count = self.stock.get(k, len(values))
+                    if len(values) > count:
+                        raise ValueError
+                    values.extend([999] * (count - len(values)))
+                picks = cleanup(buckets, need, limit.value(), keep.value())
+                result.setPlainText(
+                    f"建议清理 {sum(picks.values())} 颗\n"
+                    + "\n".join(
+                        f"{NAMES[k[0]]}{k[1]}     效能 {a}     × {b}"
+                        for (k, a), b in picks.items()
+                    )
+                )
+            except ValueError:
+                result.setPlainText("请核对格式、效能和数量，录入数不能超过库存。")
+
+        button(v, "计算清理清单", plan)
+        tool.exec()
+
+    def inventory(self, queue):
+        dialog = QDialog(self)
+        dialog.setWindowTitle("粒子备料")
+        dialog.resize(820, 660)
+        v = layout(dialog, pad=18)
+        mode = combo(
+            v,
+            ["勾选队列（排除已完成）", "全部剩余精通", "当前工坊草稿", "当前精通参考"],
+        )
+        mode.setCurrentIndex(0 if queue else 2)
+        label(
+            v,
+            "双击库存栏录入数量，留空表示未知。按形状分别统计，未计入中途获得的粒子。",
+            "muted",
+            True,
+        )
+        summary = label(v, "", "blue", True)
+        table = widget(v, QTableWidget(len(SHAPES), 5), 1)
+        table.setHorizontalHeaderLabels(["粒子", "库存", "需要", "缺少", "剩余"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.verticalHeader().hide()
+        table.setIconSize(QSize(44, 36))
+        table.verticalHeader().setDefaultSectionSize(43)
+        keys = [c + str(j) for c in COLORS for j in range(1, 9)]
+        for i, k in enumerate(keys):
+            for j in range(5):
+                it = QTableWidgetItem("")
+                if j != 1:
+                    it.setFlags(it.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                if j == 0:
+                    it.setText(NAMES[k[0]] + k[1])
+                    it.setIcon(tile_icon(k))
+                if j == 1:
+                    it.setText(str(self.stock.get(k, "")))
+                table.setItem(i, j, it)
+
+        def update(*args):
+            table.blockSignals(True)
+            selected = [
+                self.chosen - self.done,
+                TASKS.keys() - self.done,
+                [],
+                [self.key],
+            ][mode.currentIndex()]
+            demand = (
+                Counter(m[0] for m in self.plan)
+                if mode.currentIndex() == 2
+                else materials(selected)
+            )
+            missing = unknown = 0
+            for i, k in enumerate(keys):
+                text = table.item(i, 1).text().strip()
+                if text.isdecimal() and len(text) <= 4:
+                    self.stock[k] = int(text)
+                else:
+                    self.stock.pop(k, None)
+                    table.item(i, 1).setText("")
+                need = demand[k]
+                n = self.stock.get(k)
+                gap = max(0, need - n) if n is not None else 0
+                unknown += int(n is None and need > 0)
+                missing += gap
+                table.item(i, 2).setText(str(need))
+                table.item(i, 3).setText(
+                    str(gap) if n is not None or not need else "未知"
+                )
+                table.item(i, 3).setForeground(QColor("#ee526e" if gap else self.ink))
+                table.item(i, 4).setText(
+                    str(max(0, n - need)) if n is not None else "—"
+                )
+            summary.setText(
+                f"需要 {sum(demand.values())} 颗    已知缺口 {missing} 颗    还有 {unknown} 种待核对"
+            )
+            table.blockSignals(False)
+
+        table.cellChanged.connect(update)
+        mode.currentIndexChanged.connect(update)
+        update()
+        r = row(v)
+        search = widget(r, QLineEdit())
+        search.setPlaceholderText("搜索粒子，如 红3")
+
+        def narrow(text):
+            for i, k in enumerate(keys):
+                table.setRowHidden(i, text.strip() not in NAMES[k[0]] + k[1] + k)
+
+        search.textChanged.connect(narrow)
+        button(
+            r,
+            "清理预览",
+            lambda: self.preview_cleanup(
+                dialog, {k: int(table.item(i, 2).text()) for i, k in enumerate(keys)}
+            ),
+        )
+        button(r, "完成", dialog.accept)
+        dialog.exec()
+
+    def log(self, text):
+        self.logs.appendPlainText(time.strftime("%H:%M:%S   ") + text + "\n")
+        self.status.setText(text[:52])
+        self.status.setToolTip(text)
+
+    def run_queue(self):
+        if self.busy:
+            return self.cancel()
+        if self.runmode.currentIndex():
+            return self.run_one(
+                "检查" if self.runmode.currentIndex() == 2 else "摆放", True
+            )
+        if not self.chosen:
+            return self.log("请勾选要执行的精通。")
+        if not self.read():
+            return
+        try:
+            keys = planned([k for k in self.order if k in self.chosen], self.done)
+        except ValueError as ex:
+            return self.log(str(ex))
+        if not keys:
+            return self.log("勾选的精通已经全部完成。")
+        answer = QMessageBox.question(
+            self,
+            "启动全自动精通",
+            f"将自动制成最多 {len(keys)} 张卡，消耗游戏粒子与卡位，使用最低效能，不安装可选技能。不会删除卡牌。\n\n请打开游戏配方列表、清除筛选，保持色彩升序。确认后 5 秒内切回游戏。Esc 中止。\n\n确定开始？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self.launch("队列", keys=keys, file=self.file)
+
+    def run_one(self, mode, reference=False):
+        if self.busy:
+            return self.cancel()
+        t = TASKS[self.key]
+        plan = list(t["plan"] if reference else self.active_plan())
+        try:
+            targets(self.i, plan, t["center"])
+        except ValueError as ex:
+            return self.log(str(ex))
+        if mode == "制成":
+            _stats, need, active = evaluate(self.i, plan)
+            if not active or any(shortage(need, levels(self.i, TASKS))):
+                return self.log("方案没有激活区域或存在惩罚，请先调整。")
+            quality = "最高" if self.high.isChecked() else "最低"
+            if (
+                QMessageBox.question(
+                    self,
+                    "自动制成一张卡",
+                    f"将从配方列表查找「{BOARDS[self.i]['name']}」，使用 {len(plan)} 颗粒子，优先{quality}效能。将消耗材料和卡位，采用默认颜色并跳过可选技能。\n\n请在 5 秒内切回游戏配方列表。确定制成？",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                != QMessageBox.StandardButton.Yes
+            ):
+                return
+        self.launch(mode, plan=plan)
+
+    def launch(self, mode, keys=None, file=None, plan=None):
+        if self.busy:
+            return
+        if os.name != "nt":
+            return self.log("需要在 Windows 运行游戏助手。")
+        self.busy = True
+        self.stop.clear()
+        self.runbutton.setText("停止任务")
+        self.overlaybtn.setText("停止")
+        self.list.setDragEnabled(False)
+        self.list.setEnabled(False)
+        self.runmode.setEnabled(False)
+        i, key, high = (
+            self.i,
+            self.key,
+            self.high.isChecked() and self.stack.currentIndex() == 2,
+        )
+
+        def work():
+            result = None
+            try:
+                for n in range(5, 0, -1):
+                    self.message.emit(f"{mode}将在 {n} 秒后开始，请切回游戏")
+                    for _ in range(20):
+                        if (
+                            self.stop.wait(0.05)
+                            or ctypes.windll.user32.GetAsyncKeyState(27) & 32768
+                        ):
+                            raise InterruptedError("已停止")
+                if mode == "队列":
+                    QueuePlayer(self.stop, self.message.emit).execute(keys, file)
+                elif mode == "制成":
+                    QueuePlayer(self.stop, self.message.emit).craft_one(key, plan, high)
+                else:
+                    player = Player(self.stop, self.message.emit)
+                    center = TASKS[key]["center"]
+                    if mode == "浮窗":
+                        result = (player, plan, player.align(i, center), title(key))
+                    else:
+                        player.run(i, plan, center, high, mode == "检查")
+            except (OSError, ValueError, RuntimeError, ctypes.ArgumentError) as ex:
+                self.message.emit("中止   " + str(ex))
+            finally:
+                self.finished.emit(result)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def end(self, result):
+        if isinstance(result, tuple):
+            try:
+                self.guide.start(*result)
+                self.log("正在引导   F6 / F7 切换，F8 全图，Esc 结束")
+                return
+            except (OSError, ValueError) as ex:
+                self.log(str(ex))
+        if isinstance(result, str):
+            self.log(result)
+        self.busy = False
+        self.runbutton.setText("开始任务")
+        self.overlaybtn.setText("开启游戏浮窗")
+        self.list.setEnabled(True)
+        self.list.setDragEnabled(True)
+        self.runmode.setEnabled(True)
+        if self.file:
+            try:
+                self.done = read_progress(self.file)
+            except (ValueError, OSError) as ex:
+                self.log(str(ex))
+            self.chosen -= self.done
+            self.rebuild()
+            self.render()
+
+    def cancel(self):
+        self.stop.set()
+        if self.guide.isVisible():
+            self.guide.finish("浮窗已关闭")
+        if self.focused:
+            self.focus()
+
+    def closeEvent(self, e):
+        self.cancel()
+        if self.busy:
+            e.ignore()
+            QTimer.singleShot(150, self.close)
+            return
+        try:
+            self.persist()
+        except OSError as ex:
+            if (
+                QMessageBox.question(self, "草稿未保存", str(ex) + "\n仍然退出？")
+                != QMessageBox.StandardButton.Yes
+            ):
+                e.ignore()
+                return
+        self.guide.close()
+        e.accept()
