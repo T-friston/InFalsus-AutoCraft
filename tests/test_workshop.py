@@ -2,11 +2,11 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from craft.desktop import Player, arrange, targets
+from craft.desktop import Player, arrange, can_repick, targets
 from craft.model import (
     BOARDS,
     DATA,
@@ -108,6 +108,37 @@ class WorkshopTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             player.click(1170, 520)
         player.u.mouse_event.assert_not_called()
+
+    def test_repick_guard(self):
+        before = Image.new("RGB", (1280, 720))
+        after = before.copy()
+        with patch("craft.desktop.page", return_value=["r1"]):
+            self.assertFalse(can_repick(before, after, 0, "r2"))
+            self.assertTrue(can_repick(before, after, 0, "r1"))
+            for box in ((26, 557, 50, 565), (178, 331, 210, 350), (600, 300, 630, 350)):
+                after = before.copy()
+                after.paste("white", box)
+                self.assertFalse(can_repick(before, after, 0, "r1"))
+
+    def test_picker_retries_only_if_unchanged(self):
+        im = Image.new("RGB", (1280, 720))
+        ready = im.copy()
+        ready.paste("white", (26, 557, 50, 565))
+        player = Player.__new__(Player)
+        player.move = player.wait = player.log = Mock()
+        player.click = Mock()
+        player.capture = Mock(side_effect=[im, im, im, ready])
+        with patch("craft.desktop.page", return_value=["r1"]):
+            self.assertEqual(player.choose(0, "r1", False, False)[1], 65)
+        self.assertEqual(player.click.call_count, 2)
+        player.click.reset_mock()
+        player.capture = Mock(return_value=im)
+        with (
+            patch("craft.desktop.page", side_effect=[["r1"], ["p2"]]),
+            self.assertRaises(InterruptedError),
+        ):
+            player.choose(0, "r1", False, False)
+        player.click.assert_called_once()
 
     def test_penalties(self):
         move = TASKS["0.1"]["plan"][0]

@@ -48,16 +48,37 @@ def bright(im, box):
     return sum(map(max, px)) / len(px)
 
 
-def matches(im, name):
+def title_matches(im, name):
     area, threshold, ref = STATES[name]
     data = im.crop(area).convert("L").resize((16, 4)).get_flattened_data()
-    if sum(abs(a - b) for a, b in zip(data, bytes.fromhex(ref))) >= 64 * threshold:
+    return sum(abs(a - b) for a, b in zip(data, bytes.fromhex(ref))) < 64 * threshold
+
+
+def matches(im, name):
+    if not title_matches(im, "配方" if name == "大卡片" else name):
         return False
-    if name == "配方":
-        return (
-            bright(im, (40, 508, 106, 525)) > 42
-            and bright(im, (233, 508, 310, 527)) < 155
-        )
+    if name in ("配方", "大卡片"):
+        # 同一个「配方」标签有两种布局，用筛选栏和展开图标区分。
+        y = 81 if name == "大卡片" else 505
+        if (
+            sum(
+                v > 145
+                for v in im.crop((35, y, 121, y + 27)).convert("L").get_flattened_data()
+            )
+            < 50
+        ):
+            return False
+        if name == "大卡片":
+            return (
+                sum(
+                    v > 150
+                    for v in im.crop((726, 619, 774, 665))
+                    .convert("L")
+                    .get_flattened_data()
+                )
+                > 165
+            )
+        return bright(im, (350, 501, 385, 534)) > 70
     if name == "棋盘":
         return bright(im, (266, 16, 298, 40)) > 120
     if name == "最终确认":
@@ -65,6 +86,7 @@ def matches(im, name):
             bright(im, (1052, 634, 1242, 680)) > 200
             and bright(im, (1199, 28, 1255, 76)) > 38
             and not matches(im, "空技能槽")
+            and not trait_help(im)
         )
     if name == "空技能槽":
         return (
@@ -72,6 +94,16 @@ def matches(im, name):
             and bright(im, (420, 400, 588, 425)) < 140
         )
     return True
+
+
+def trait_help(im):
+    # 首次带特性槽制卡有四页教学，底下的制成按钮仍然可见。
+    return (
+        bright(im, (180, 330, 423, 392)) > 212
+        and bright(im, (860, 330, 1100, 392)) > 212
+        and bright(im, (161, 413, 182, 436)) > 110
+        and bright(im, (161, 407, 399, 412)) > 110
+    )
 
 
 def challenge_lit(im, key):
@@ -129,9 +161,29 @@ class QueuePlayer(Player):
         self.move(930, 120)
         self.wait(0.42)
 
+    def leave_board(self):
+        self.action("棋盘", 197, 28, 0.92)
+        self.until("配方", "大卡片")
+
+    def open_board(self):
+        self.action("配方", 1001, 414, 1.35)
+        mode, im = self.until("棋盘", "配方")
+        if mode == "配方":
+            # 仅重试无消耗的配方入口，绝不重复最终制成。
+            self.move(930, 120)
+            self.wait(0.6)
+            im = self.capture()
+            if matches(im, "配方") and bright(im, (909, 390, 1097, 445)) >= 180:
+                self.log("仍在配方页，重试打开棋盘")
+                self.action("配方", 1001, 414, 1.35)
+            self.until("棋盘")
+
     def locate(self, i):
         # 从配方列表首页起逐页识别，位置缓存只加速查找，永远重新核对棋盘。
-        _, im = self.until("配方")
+        mode, im = self.until("配方", "大卡片")
+        if mode == "大卡片":
+            self.action("大卡片", 750, 645, 0.82)
+            _, im = self.until("配方")
         for _ in range(5):
             old = im.crop((92, 570, 1180, 665))
             self.action("配方", 48, 630, 0.65)
@@ -159,16 +211,14 @@ class QueuePlayer(Player):
                 _, im = self.until("配方")
                 if bright(im, (909, 390, 1097, 445)) < 180:
                     continue
-                self.action("配方", 1001, 414, 1.05)
-                self.until("棋盘")
+                self.open_board()
                 self.zoom_out()
                 im = self.capture()
                 if board_score(im, i, (640, 360)) >= 0.83:
                     check_board(im, i, (640, 360))
                     self.cache[i] = (pg, x)
                     return
-                self.action("棋盘", 197, 28, 0.92)
-                self.until("配方")
+                self.leave_board()
             _, im = self.until("配方")
             if len(candidates) < 11:
                 break
@@ -188,6 +238,9 @@ class QueuePlayer(Player):
         if key in read_progress(file) or not challenge_lit(self.capture(), key):
             raise InterruptedError("精通未亮起或已经完成，已保留棋盘")
         self.confirm()
+        self.check_result(key, file)
+
+    def check_result(self, key, file):
         end = time.monotonic() + 4
         while key not in read_progress(file):
             if time.monotonic() > end:
@@ -196,10 +249,27 @@ class QueuePlayer(Player):
         self.action("已获得", 640, 360, 1.55)
         self.until("精通完成")
         self.action("精通完成", 640, 355, 1.25)
-        self.until("配方")
+        self.until("配方", "大卡片")
 
     def confirm(self):
-        self._press(1171, 522, 0.56)
+        self._press(1171, 522, 1.6)
+        self.confirm_card()
+
+    def confirm_card(self):
+        for n in range(4):
+            im = self.capture()
+            if not trait_help(im):
+                break
+            if not title_matches(im, "最终确认"):
+                raise InterruptedError("无法确认特性教学页面")
+            self.log("特性槽教学，翻到下一页")
+            self.guard()
+            self.u.keybd_event(0x20, 0x39, 8, 0)
+            try:
+                self.wait(0.06)
+            finally:
+                self.u.keybd_event(0x20, 0x39, 10, 0)
+            self.wait(1.85)
         self.until("最终确认")
         self.action("最终确认", 1145, 657, 0.65)
         state, _ = self.until("空技能槽", "已获得")

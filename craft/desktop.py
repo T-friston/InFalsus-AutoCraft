@@ -37,6 +37,45 @@ def arrange(moves, pages):
     return sorted((slots[k], n, k, x, y) for n, (k, x, y) in enumerate(moves))
 
 
+def picker(im, xx, high):
+    # 展开列表时两侧快捷按钮固定，折叠时跟随所选粒子。
+    def light(x):
+        return (
+            sum(
+                v > 130
+                for v in im.crop((x, 557, x + 24, 565))
+                .convert("L")
+                .get_flattened_data()
+            )
+            > 65
+        )
+
+    if light(18) and light(1196):
+        return 1230 if high else 49
+    if light(max(20, xx - 109)) or light(xx + 45):
+        return min(1229, xx + 77) if high else max(65, xx - 78)
+    return None
+
+
+def changed(before, after, box):
+    return bool(
+        ImageChops.difference(before.crop(box), after.crop(box))
+        .convert("L")
+        .point(lambda n: 255 if n > 26 else 0)
+        .getbbox()
+    )
+
+
+def can_repick(before, after, j, key):
+    # 选择栏已收起，且已使用数量、效能文字和整个可见棋盘都未变化才可重取。
+    return (
+        picker(after, 135 + j * 70, False) is None
+        and page(after)[j] == key
+        and not changed(before, after, (165, 326, 216, 365))
+        and not changed(before, after, (237, 48, 1070, 548))
+    )
+
+
 class Player:
     def __init__(self, stop, log):
         self.stop = stop
@@ -82,13 +121,26 @@ class Player:
             or self.u.GetAncestor(self.u.WindowFromPoint(p), 2) != self.h
         ):
             raise InterruptedError("游戏被遮挡")
-        if not self.u.SetCursorPos(p.x, p.y):
-            raise InterruptedError("无法定位鼠标")
-        self.wait(0.045)
-        actual = wt.POINT()
-        self.u.GetCursorPos(ct.byref(actual))
-        if abs(actual.x - p.x) + abs(actual.y - p.y) > 5:
-            raise InterruptedError("检测到鼠标移动")
+        # Unity 需要鼠标移动事件更新悬停目标。相对整个虚拟桌面定位。
+        vx, vy, vw, vh = (self.u.GetSystemMetrics(n) for n in (76, 77, 78, 79))
+        if not (vx <= p.x < vx + vw and vy <= p.y < vy + vh):
+            raise InterruptedError("游戏窗口不在可见屏幕内")
+        # 游戏的虚拟指针偶尔会漏掉第一次大幅移动。用两次微移刷新悬停。
+        for offset, delay in ((0, 0.018), (1, 0.018), (0, 0.042)):
+            self.u.mouse_event(
+                0xC001,
+                round((p.x + offset - vx + 0.5) * 65536 / vw),
+                round((p.y - vy + 0.5) * 65536 / vh),
+                0,
+                0,
+            )
+            self.wait(delay)
+            actual = wt.POINT()
+            if (
+                not self.u.GetCursorPos(ct.byref(actual))
+                or abs(actual.x - p.x - offset) + abs(actual.y - p.y) > 5
+            ):
+                raise InterruptedError("检测到鼠标移动")
 
     def click(self, x, y, t=0.18):
         if not (
@@ -104,7 +156,7 @@ class Player:
         self.guard()
         self.u.mouse_event(2, 0, 0, 0, 0)
         try:
-            self.wait(0.055)
+            self.wait(0.085)
         finally:
             self.u.mouse_event(4, 0, 0, 0, 0)
         self.wait(t)
@@ -150,6 +202,33 @@ class Player:
         check_board(im, i, center)
         return center
 
+    def choose(self, j, key, high, repeat):
+        xx = 135 + j * 70
+        if not repeat:
+            self.move(xx, 652)
+            if page(self.capture())[j] != key:
+                raise InterruptedError("粒子栏变化，停止摆放")
+            self.click(xx, 682, 0.35)
+        for attempt in range(2):
+            im = self.capture()
+            pick = picker(im, xx, high)
+            if pick is not None:
+                return im, pick
+            if attempt or repeat:
+                break
+            # 偶发漏点时先移开指针，只在栏位仍是同一种且面板未展开时重选。
+            self.move(990, 135)
+            self.wait(0.3)
+            im = self.capture()
+            pick = picker(im, xx, high)
+            if pick is not None:
+                return im, pick
+            if page(im)[j] != key:
+                break
+            self.log("效能栏未打开，重新选择一次 " + key)
+            self.click(xx, 682, 0.5)
+        raise InterruptedError("无法识别效能选择栏，请检查粒子数量")
+
     def run(self, i, plan, center, high=False, inspect=False):
         targets(i, plan, center)
         center = self.align(i, center)
@@ -179,43 +258,20 @@ class Player:
                 self.click(1228, 682, 0.54)
                 current += 1
                 prev = None
-            xx = 135 + j * 70
-            if prev != j:
-                if page(self.capture())[j] != key:
-                    raise InterruptedError("粒子栏变化，停止摆放")
-                self.click(xx, 682, 0.27)
-            im = self.capture()
-
-            # 展开列表时两侧快捷按钮固定，折叠时跟随所选粒子。
-            def light(x, im=im):
-                return (
-                    sum(
-                        v > 130
-                        for v in im.crop((x, 557, x + 24, 565))
-                        .convert("L")
-                        .get_flattened_data()
-                    )
-                    > 65
-                )
-
-            if light(18) and light(1196):
-                pick = 1230 if high else 49
-            elif light(max(20, xx - 109)) or light(xx + 45):
-                pick = min(1229, xx + 77) if high else max(65, xx - 78)
-            else:
-                raise InterruptedError("无法识别效能选择栏，请检查粒子数量")
-            self.click(pick, 597, 0.12)
-            self.move((x + pick) / 2, (597 + y) / 2)
-            self.click(x, y, 0.23)
-            self.move(990, 135)
-            if (
-                not ImageChops.difference(im, self.capture())
-                .crop((x - 10, y - 10, x + 10, y + 10))
-                .convert("L")
-                .point(lambda n: 255 if n > 26 else 0)
-                .getbbox()
-            ):
-                raise InterruptedError("未检测到落子，已停止")
+            for attempt in range(2):
+                im, pick = self.choose(j, key, high, prev == j and not attempt)
+                self.click(pick, 597, 0.32)
+                for f in (0.4, 0.8):
+                    self.move(pick + (x - pick) * f, 597 + (y - 597) * f)
+                self.click(x, y, 0.28)
+                self.move(990, 135)
+                self.wait(0.16)
+                after = self.capture()
+                if changed(im, after, (x - 10, y - 10, x + 10, y + 10)):
+                    break
+                if attempt or not can_repick(im, after, j, key):
+                    raise InterruptedError("未检测到落子，已停止")
+                self.log("棋盘及已用数量未变化，重新取粒子一次 " + key)
             prev = j
             self.log(f"{step}/{len(order)}  {key}")
         self.log("摆放结束")
