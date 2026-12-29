@@ -1,0 +1,117 @@
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from unittest.mock import Mock
+
+from PIL import Image
+
+from craft.desktop import Player, arrange, targets
+from craft.model import (
+    BOARDS,
+    DATA,
+    SHAPES,
+    TASKS,
+    evaluate,
+    index,
+    levels,
+    load_plan,
+    passes,
+    read_progress,
+    route,
+    share,
+    shortage,
+    validate,
+)
+from craft.vision import check_board, color, page
+
+
+class WorkshopTests(unittest.TestCase):
+    def test_progression(self):
+        path = list(route())
+        self.assertEqual(path[0], "0.1")
+        self.assertEqual(len(set(path)), 85)
+        self.assertEqual({index(k) for k in path}, set(range(42)))
+        self.assertEqual(len(SHAPES), 40)
+        done = set()
+        for k in path:
+            with self.subTest(key=k):
+                i = index(k)
+                t = TASKS[k]
+                plan = validate(i, t["plan"])
+                stats, need, active = evaluate(i, plan)
+                self.assertTrue(active)
+                self.assertTrue(passes(k, stats))
+                self.assertFalse(any(shortage(need, levels(i, done))))
+                self.assertEqual(len(targets(i, plan, t["center"])), len(plan))
+                self.assertEqual(load_plan(share(i, plan)), (i, plan))
+                done.add(k)
+        self.assertFalse(list(route(done)))
+
+    def test_extras(self):
+        for key, plan in DATA["extras"].items():
+            self.assertTrue(targets(int(key), plan, TASKS[key + ".1"]["center"]))
+
+    def test_limits(self):
+        for bad in (
+            [["x0", 0, 0]],
+            [["r1", False, 0]],
+            [["r1", 1000, 0]],
+            [["r1", 0, 0]] * 61,
+        ):
+            with self.assertRaises(ValueError):
+                validate(0, bad)
+        for text in ("{}", '{"format":"ifac-1","board":true,"pieces":[]}', "x" * 16001):
+            with self.assertRaises(ValueError):
+                load_plan(text)
+        with self.assertRaises(ValueError):
+            targets(0, TASKS["0.1"]["plan"], (100, 100))
+
+    def test_save(self):
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "savestate_V6.sav"
+            code = BOARDS[0]["code"].encode()
+            raw = (
+                b"\x11\x05\xff\xff\xff"
+                + len(code).to_bytes(4, "little")
+                + code
+                + b"11111111-1111-1111-1111-111111111111"
+                + bytes(20)
+                + (5).to_bytes(4, "little")
+            )
+            p.write_bytes(raw)
+            self.assertEqual(read_progress(p), {"0.1", "0.3"})
+            self.assertEqual(p.read_bytes(), raw)
+            for invalid in (b"", raw[:-2], raw + raw, raw[:-4] + bytes([9, 0, 0, 0])):
+                p.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    read_progress(p)
+
+    def test_inventory(self):
+        self.assertEqual(color((6, 45, 46), 18), "g")
+        self.assertEqual(color((12, 44, 59), 18), "b")
+        empty = Image.new("RGB", (1280, 720))
+        self.assertFalse(any(page(empty)))
+        with self.assertRaises(ValueError):
+            check_board(empty, 0, (640, 360))
+        for rows in ([["g1"]], [["r1", "r1"]]):
+            with self.assertRaises(ValueError):
+                arrange([("r1", 500, 300)], rows)
+
+    def test_stop(self):
+        player = Player.__new__(Player)
+        player.stop = Event()
+        player.stop.set()
+        player.u = Mock()
+        with self.assertRaises(InterruptedError):
+            player.rect()
+        with self.assertRaises(ValueError):
+            player.click(1170, 520)
+        player.u.mouse_event.assert_not_called()
+
+    def test_penalties(self):
+        move = TASKS["0.1"]["plan"][0]
+        self.assertEqual(evaluate(0, [move, move])[1][2], len(SHAPES[move[0]]))
+        self.assertEqual(
+            evaluate(0, [("r1", -100, 0), ("r1", 100, 0)])[1], (2, 2, 0, 1)
+        )
