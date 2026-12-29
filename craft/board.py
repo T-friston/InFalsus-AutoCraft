@@ -3,17 +3,20 @@
 import ctypes
 import math
 import os
+import time
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
+    QGuiApplication,
     QIcon,
     QPainter,
     QPainterPath,
     QPen,
     QPixmap,
     QPolygonF,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import QWidget
 
@@ -252,39 +255,113 @@ class Board(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.setPen(NONE)
+        if self.editable and self.dark:
+            grad = QRadialGradient(
+                self.width() / 2,
+                self.height() * 0.85,
+                max(self.height(), self.width()) * 0.7,
+            )
+            grad.setColorAt(0, QColor("#122734"))
+            grad.setColorAt(1, QColor("#040d16"))
+            p.fillRect(self.rect(), grad)
         p.setBrush(QColor("#171b23" if self.dark else "#f5f7fb"))
-        p.drawRoundedRect(QRectF(self.rect()), 12, 12)
+        if not (self.editable and self.dark):
+            p.drawRoundedRect(QRectF(self.rect()), 12, 12)
         p.setPen(QPen(QColor("#2b313d" if self.dark else "#dce2eb"), 1.7))
-        for x in range(12, self.width(), 22):
+        for x in range(12, self.width() if not self.editable else 0, 22):
             p.drawPoints([QPointF(x, y) for y in range(12, self.height(), 22)])
         u, origin = self.coords()
 
         def pos(pt):
             return project(*pt, u, origin)
 
+        if self.editable:
+            p.setPen(QPen(color("#365768" if self.dark else "#95adbe", 65), 0.8))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            step = 2 * u / math.sqrt(3)
+            for q in range(
+                math.floor(-origin[0] / u) - 1,
+                math.ceil((self.width() - origin[0]) / u) + 1,
+            ):
+                for j in range(-1, math.ceil(self.height() / step) + 1):
+                    hexagon(
+                        p,
+                        origin[0] + q * u,
+                        (origin[1] - q * step / 2) % step + j * step,
+                        0.619 * u,
+                        Qt.BrushStyle.NoBrush,
+                        color("#355567" if self.dark else "#adc3d5", 64),
+                        0.9,
+                    )
         for a, b, c in BOARDS[self.i]["map"]:
             x, y = pos((a, b))
             if c:
                 ink = INK[c]
-                hexagon(p, x, y, u * 0.535, color(ink, 50), color(ink, 190), 1.3)
+                if self.editable:
+                    grad = QRadialGradient(x, y, u * 0.64)
+                    grad.setColorAt(
+                        0, QColor(ink).darker(410) if self.dark else color(ink, 45)
+                    )
+                    grad.setColorAt(
+                        1, QColor(ink).darker(195) if self.dark else color(ink, 110)
+                    )
+                    hexagon(p, x, y, u * 0.625, grad, color(ink, 176), 1)
+                else:
+                    hexagon(p, x, y, u * 0.535, color(ink, 50), color(ink, 190), 1.3)
                 p.setPen(NONE)
                 p.setBrush(color(ink, 210))
-                p.drawEllipse(QPointF(x, y), u * 0.085, u * 0.085)
+                if self.editable and u >= 15:
+                    p.setPen(QPen(color(ink, 172), max(0.9, u * 0.042)))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    motif = "rygbp".index(c)
+                    for a in range(3 + motif):
+                        ang = a * 2 * math.pi / (3 + motif)
+                        p.drawLine(
+                            QPointF(
+                                x + u * 0.095 * math.cos(ang),
+                                y + u * 0.095 * math.sin(ang),
+                            ),
+                            QPointF(
+                                x + u * 0.237 * math.cos(ang + 0.6),
+                                y + u * 0.237 * math.sin(ang + 0.6),
+                            ),
+                        )
+                else:
+                    p.drawEllipse(QPointF(x, y), u * 0.085, u * 0.085)
             else:
                 hexagon(
                     p,
                     x,
                     y,
-                    u * 0.535,
-                    QColor("#303847" if self.dark else "#e5eaf2"),
+                    u * (0.621 if self.editable else 0.535),
+                    QColor("#213540" if self.dark else "#e5eaf2"),
                     QColor("#434b57" if self.dark else "#d1d9e6"),
                 )
         used = set()
         for n, m in enumerate(self.plan, 1):
-            for pt in cells(m):
+            points = cells(m)
+            ink = QColor(INK[m[0][0]])
+            if self.editable:
+                # 同一颗粒子内部相邻格有连桥，方便看清取放边界。
+                for q, r in points:
+                    for dq, dr in ((1, 0), (1, -1), (0, 1)):
+                        neighbor = q + dq, r + dr
+                        if neighbor in points:
+                            a, b = QPointF(*pos((q, r))), QPointF(*pos(neighbor))
+                            p.setPen(QPen(ink.lighter(135), u * 0.52))
+                            p.drawLine(a, b)
+                            p.setPen(QPen(ink.darker(166), u * 0.43))
+                            p.drawLine(a, b)
+            for pt in points:
                 x, y = pos(pt)
-                ink = QColor(INK[m[0][0]])
-                hexagon(p, x, y, u * 0.535, ink, ink.darker(117))
+                if self.editable:
+                    grad = QRadialGradient(x, y, 0.65 * u)
+                    grad.setColorAt(0, ink.lighter(125))
+                    grad.setColorAt(0.74, ink.darker(190))
+                    grad.setColorAt(1, ink)
+                    hexagon(p, x, y, u * 0.612, grad, ink.lighter(135), 1.3)
+                else:
+                    hexagon(p, x, y, u * 0.535, ink, ink.darker(117))
                 if pt in used:
                     hexagon(
                         p,
@@ -296,11 +373,39 @@ class Board(QWidget):
                         2,
                     )
                 used.add(pt)
-            if u > 14:
+            if self.editable:
+                for pt in points:
+                    x, y = pos(pt)
+                    p.setPen(NONE)
+                    p.setBrush(color("#ffffff", 218))
+                    p.drawEllipse(QPointF(x, y), u * 0.058, u * 0.058)
+            if not self.editable and u > 14:
                 x, y = pos(m[1:])
                 p.setFont(font(max(9, min(19, round(u * 0.37))), True))
                 p.setPen(QColor("#122437" if m[0][0] == "y" else "#ffffff"))
                 p.drawText(QRectF(x - u, y - u, u * 2, 2 * u), MID, str(n))
+        if self.editable and u >= 12:
+            mapping = {(a, b): c for a, b, c in BOARDS[self.i]["map"]}
+            occupied = {(a, b, m[0][0]) for m in self.plan for a, b in cells(m)}
+            for zone, bonus in BOARDS[self.i]["zones"]:
+                c = mapping[tuple(zone[0])]
+                count = sum((a, b, mapping[a, b]) in occupied for a, b in zone)
+                pts = [pos(pair) for pair in zone]
+                x = sum(a for a, b in pts) / len(pts)
+                y = sum(b for a, b in pts) / len(pts)
+                x, y = min(pts, key=lambda a: (a[0] - x) ** 2 + (a[1] - y) ** 2)
+                w = min(68, max(36, u * 2.12))
+                h = max(13, min(23, 0.77 * u))
+                p.setPen(QPen(QColor(INK[c]).lighter(115), 1))
+                p.setBrush(
+                    color(INK[c], 238) if count == len(zone) else color("#07111f", 229)
+                )
+                p.drawRect(QRectF(x - w / 2, y - h / 2, w, h))
+                p.setFont(font(int(h * 0.71), True))
+                p.setPen(color("#f0faff"))
+                p.drawText(
+                    QRectF(x - w / 2, y - h / 2, w, h), MID, f"{count}/{len(zone)}"
+                )
         for m in [
             self.hint,
             (self.piece, *self.cursor_hex) if self.cursor_hex else None,
@@ -327,8 +432,6 @@ class Board(QWidget):
 
 
 class Guide(QWidget):
-    ended = Signal(str)
-
     def __init__(self):
         super().__init__(
             None,
@@ -351,40 +454,112 @@ class Guide(QWidget):
         self.down = set()
         self.plan = []
 
-    def start(self, player, plan, center, name):
-        self.player = player
-        self.plan = plan
-        self.name = name
-        self.origin = center
-        self.step = 0
-        self.full = False
+        self.key = ""
+        self.bounds = ()
+        self.paused = False
+
+    def begin(self, stop):
+        self.stop = stop
+        self.key = ""
+        self.bounds = ()
+        self.escape_since = None
         self.down.clear()
-        player.guard()
-        self.show()
-        a, b, c, d = player.bounds
-        if os.name == "nt":
-            u = ctypes.windll.user32
-            # 使用物理像素定位，支持不同系统缩放。
-            u.SetWindowPos(int(self.winId()), -1, a, b, c - a, d - b, 0x0010 | 0x0040)
+        self.paused = self.full = False
+        self.step = 0
         self.timer.start(40)
+
+    def present(self, frame):
+        if not self.timer.isActive() or self.stop.is_set():
+            return
+        self.name = frame.text
+        if not frame.bounds or self.paused or not self.foreground():
+            self.hide()
+            return
+        if frame.pose:
+            if frame.key != self.key:
+                self.step = 0
+                self.key = frame.key
+            self.origin = (frame.pose.x, frame.pose.y)
+            self.unit = frame.pose.unit
+        self.plan = frame.plan
+        self.step = (
+            min(self.step, max(0, len(self.plan) - 1)) if self.plan else self.step
+        )
+        if not self.isVisible() or frame.bounds != self.bounds:
+            self.bounds = frame.bounds
+            a, b, c, d = frame.bounds
+            # 游戏报告物理像素，Qt 的窗体和画布使用逻辑像素。先同步两者，
+            # 再用原生坐标微调位置，避免高 DPI 下只显示默认 640×480 的画布。
+            if os.name == "nt":
+                screens = QGuiApplication.screens()
+
+                def overlap(screen):
+                    g, ratio = screen.geometry(), screen.devicePixelRatio()
+                    return max(
+                        0, min(c, g.x() + g.width() * ratio) - max(a, g.x())
+                    ) * max(0, min(d, g.y() + g.height() * ratio) - max(b, g.y()))
+
+                screen = max(screens, key=overlap)
+                self.setScreen(screen)
+                g, ratio = screen.geometry(), screen.devicePixelRatio()
+                self.setGeometry(
+                    g.x() + round((a - g.x()) / ratio),
+                    g.y() + round((b - g.y()) / ratio),
+                    round((c - a) / ratio),
+                    round((d - b) / ratio),
+                )
+                u = ctypes.windll.user32
+                handle = ctypes.c_void_p(int(self.winId()))
+                # 忽略自身半透明图层，避免提示干扰下一帧的棋盘定位。
+                u.SetWindowDisplayAffinity(handle, 0x11)
+                self.show()
+                u.SetWindowPos(
+                    handle, ctypes.c_void_p(-1), a, b, c - a, d - b, 0x0010 | 0x0040
+                )
+            else:
+                self.setGeometry(a, b, c - a, d - b)
+                self.show()
         self.update()
 
-    def finish(self, reason):
+    def finish(self):
         self.timer.stop()
         self.hide()
-        self.ended.emit(reason)
+        self.plan = []
+
+    def foreground(self):
+        if os.name != "nt":
+            return False
+        u = ctypes.windll.user32
+        h = u.FindWindowW("UnityWndClass", "In Falsus")
+        return bool(h and u.GetForegroundWindow() == h and not u.IsIconic(h))
 
     def tick(self):
-        try:
-            self.player.guard()
-        except (OSError, ValueError) as ex:
-            self.finish(str(ex))
+        if self.stop.is_set():
+            self.finish()
             return
-        now = {k for k in (117, 118, 119) if self.player.u.GetAsyncKeyState(k) & 32768}
-        for k in now - self.down:
-            if k == 119:
+        if not self.foreground():
+            self.hide()
+            self.down.clear()
+            self.escape_since = None
+            return
+        u = ctypes.windll.user32
+        now = {k for k in (27, 117, 118, 119, 120) if u.GetAsyncKeyState(k) & 32768}
+        if 27 in now:
+            if self.escape_since is None:
+                self.escape_since = time.monotonic()
+            elif time.monotonic() - self.escape_since >= 0.7:
+                self.stop.set()
+                self.finish()
+                return
+        else:
+            self.escape_since = None
+        for k in now - self.down - {27}:
+            if k == 120:
+                self.paused = not self.paused
+                self.hide()
+            elif k == 119:
                 self.full = not self.full
-            else:
+            elif self.plan:
                 self.step = max(
                     0, min(len(self.plan) - 1, self.step + (1 if k == 118 else -1))
                 )
@@ -392,46 +567,60 @@ class Guide(QWidget):
         self.down = now
 
     def paintEvent(self, e):
-        if not self.plan:
-            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.scale(self.width() / 1280, self.height() / 720)
+        if not self.plan:
+            p.setBrush(color("#061722", 232))
+            p.setPen(QPen(color("#8ccede", 180), 1))
+            p.drawRoundedRect(QRectF(328, 4, 624, 36), 4, 4)
+            p.setPen(color("#dcf8ff"))
+            p.setFont(font(14, True))
+            p.drawText(QRectF(328, 4, 624, 36), MID, self.name + "    ·    F9 隐藏")
+            p.end()
+            return
+        p.save()
+        p.setClipRect(QRectF(230, 55, 838, 503))
         for j, m in enumerate(self.plan):
             if j != self.step and not self.full:
                 continue
             for pt in cells(m):
-                x, y = project(*pt, center=self.origin)
+                x, y = project(*pt, unit=self.unit, center=self.origin)
                 hexagon(
                     p,
                     x,
                     y,
-                    11,
+                    self.unit * 0.562,
                     color(INK[m[0][0]], 145 if j == self.step else 72),
                     QColor("white") if j == self.step else QColor(INK[m[0][0]]),
                     1.6,
                 )
-            x, y = project(*m[1:], center=self.origin)
+            x, y = project(*m[1:], unit=self.unit, center=self.origin)
             p.setPen(QPen(QColor("#122337"), 1))
             p.setBrush(QColor("#ffffff"))
             p.drawEllipse(QPointF(x, y), 4, 4)
+        p.restore()
         k = self.plan[self.step][0]
         p.setBrush(color("#111827", 236))
         p.setPen(QPen(color("#91a7bc", 145), 1))
-        p.drawRoundedRect(QRectF(448, 7, 519, 55), 9, 9)
+        p.drawRoundedRect(QRectF(431, 5, 598, 55), 9, 9)
         p.drawPixmap(
-            QRectF(457, 12, 55, 44),
+            QRectF(442, 10, 55, 44),
             tile_icon(k).pixmap(QSize(112, 92)),
             QRectF(0, 0, 112, 92),
         )
         p.setPen(color("#ffffff"))
         p.setFont(font(15, True))
         p.drawText(
-            519,
+            504,
             29,
             f"{self.name}      {self.step + 1} / {len(self.plan)}     {NAMES[k[0]]}色 {k[1]} 号",
         )
         p.setFont(font(12))
         p.setPen(color("#cdd7e8"))
-        p.drawText(519, 50, "F6 上一步     F7 下一步     F8 全图     Esc 退出")
+        p.drawText(
+            504,
+            48,
+            "F6 上一步     F7 下一步     F8 全图     F9 隐藏 / 显示     长按 Esc 退出",
+        )
         p.end()

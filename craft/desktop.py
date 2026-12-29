@@ -161,15 +161,15 @@ class Player:
             self.u.mouse_event(4, 0, 0, 0, 0)
         self.wait(t)
 
+    def capture_pair(self):
+        self.guard()
+        source = ImageGrab.grab(self.bounds, all_screens=True)
+        im = source.resize((1280, 720), Image.Resampling.BILINEAR).convert("RGB")
+        self.guard()
+        return im, source
+
     def capture(self):
-        self.guard()
-        im = (
-            ImageGrab.grab(self.bounds, all_screens=True)
-            .resize((1280, 720), Image.Resampling.BILINEAR)
-            .convert("RGB")
-        )
-        self.guard()
-        return im
+        return self.capture_pair()[0]
 
     def pan(self, dx, dy):
         self.move(630, 315)
