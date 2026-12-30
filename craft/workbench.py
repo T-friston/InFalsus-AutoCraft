@@ -1,4 +1,4 @@
-"""拼豆工坊桌面端。三个工作区共享同一个游戏连接与草稿。"""
+"""桌面端。三个工作区共享同一个游戏连接与草稿。"""
 
 import ctypes
 import json
@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from . import APP_NAME
 from .automatic import (
     QueuePlayer,
     available_tasks,
@@ -273,6 +274,7 @@ def style(dark, scale):
     QWidget#panel, QWidget#header {{background:{card};border:1px solid {line};border-radius:10px;}}
     QWidget#header {{border-radius:0;border:0;border-bottom:1px solid {line};}}
     QLabel {{background:transparent;}}
+    QLabel#brand {{font-size:20px;font-weight:600;}}
     QLabel#title {{font-size:{scale + 4}px;font-weight:600;}}
     QLabel#big {{font-size:{scale + 11}px;font-weight:600;}}
     QLabel#muted {{color:{muted};font-size:{scale - 1}px;}}
@@ -286,7 +288,7 @@ def style(dark, scale):
     QPushButton:hover,QToolButton:hover,QPushButton#flat:hover {{background:{hover};color:{accent};}}
     QPushButton:checked,QToolButton:checked {{color:{accent};background:{sel};border:1px solid {accent};}}
     QPushButton#flat {{background:transparent;border:0;padding:5px 8px;color:{muted};}}
-    QPushButton#nav {{background:transparent;border:0;border-bottom:3px solid transparent;border-radius:0;padding:9px 15px;color:{muted};font-size:{scale + 1}px;}}
+    QPushButton#nav {{background:transparent;border:0;border-bottom:3px solid transparent;border-radius:0;padding:9px 9px;color:{muted};font-size:{scale + 1}px;}}
     QPushButton#nav:checked {{color:{accent};border-bottom:3px solid {accent};font-weight:600;}}
     QPushButton#start {{color:white;background:#216fd7;border:none;min-height:32px;font-size:{scale + 2}px;font-weight:600;}}
     QPushButton#start:hover {{background:#135fc2;}}
@@ -371,7 +373,7 @@ class Studio(QMainWindow):
         self.portraits = {}
         self.mode = ""
         self.restore()
-        self.setWindowTitle("拼豆工坊   ·   In Falsus AutoCraft")
+        self.setWindowTitle(APP_NAME)
         self.setWindowIcon(symbol("logo", "#fff"))
         self.setMinimumSize(1100, 690)
         a = QApplication.primaryScreen().availableGeometry()
@@ -386,8 +388,8 @@ class Studio(QMainWindow):
         top.setContentsMargins(22, 0, 20, 0)
         logo = label(top)
         logo.setPixmap(symbol("logo", "#fff").pixmap(36, 36))
-        label(top, "拼豆工坊", "title")
-        top.addSpacing(28)
+        label(top, APP_NAME, "brand")
+        top.addSpacing(14)
         self.tabs = []
         for i, (name, icon) in enumerate(
             [("自动脚本", "check"), ("拼豆工坊", "grid"), ("游戏内辅助", "screen")]

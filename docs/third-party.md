@@ -1,6 +1,6 @@
 # 第三方组件
 
-[拼豆工坊](https://github.com/T-friston/InFalsus-AutoCraft) 的原创代码使用 [MIT 许可](../LICENSE)。游戏名称、卡牌名称及游戏内容归原权利人所有。
+[in falsus拼豆小助手](https://github.com/T-friston/InFalsus-AutoCraft) 的原创代码使用 [MIT 许可](../LICENSE)。游戏名称、卡牌名称及游戏内容归原权利人所有。
 
 Windows 文件夹版使用以下项目。解压后可在 `docs/licenses` 查看随包提供的许可文本。
 

@@ -1,4 +1,4 @@
-拼豆工坊 · Windows x64
+in falsus拼豆小助手 · Windows x64
 
 把整个文件夹解压，保留 _internal，双击 InFalsus-AutoCraft.exe。
 无需安装 Python，无需复制到游戏目录。

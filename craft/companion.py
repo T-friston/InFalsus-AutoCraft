@@ -9,6 +9,7 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from . import APP_NAME
 from .board import tile_icon
 from .encounter import advice, battle_lines, forecast, recommend
 from .model import COLORS, NAMES, SHAPES, TASKS, describe, index, title
@@ -87,7 +88,7 @@ class Companion(QWidget):
         )
         self.guide = guide
         self.setObjectName("companion")
-        self.setWindowTitle("拼豆助手")
+        self.setWindowTitle(APP_NAME)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.position = (0.016, 0.18)
@@ -351,7 +352,13 @@ class Companion(QWidget):
         f = self.frame
         if f is None:
             return
-        self.handle.setText("◆  助手" if self.is_folded else "拼豆助手 · " + f.scene)
+        caption = APP_NAME + " · " + f.scene
+        # 窄窗优先显示完整名称，给右侧的说明、缩放和收起按钮留出空间。
+        room = [282, 326, 382][self.size_mode] - 149
+        if self.handle.fontMetrics().horizontalAdvance(caption) > room:
+            caption = APP_NAME
+        self.handle.setText("◆  小助手" if self.is_folded else caption)
+        self.handle.setAccessibleName(APP_NAME + " · " + f.scene)
         self.explain.setVisible(not self.is_folded)
         self.explain.setText("返回" if self.help_open else "说明")
         self.small.setVisible(not self.is_folded)

@@ -9,8 +9,8 @@ body:
   - type: input
     id: version
     attributes:
-      label: 工坊版本和游戏版本
-      placeholder: 例如 v0.1.0，游戏版本不知道也可以
+      label: 小助手版本和游戏版本
+      placeholder: 例如 v0.1.1，游戏版本不知道也可以
   - type: input
     id: screen
     attributes:

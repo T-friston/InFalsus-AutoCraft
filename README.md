@@ -1,4 +1,4 @@
-# In Falsus 拼豆工坊
+# in falsus拼豆小助手
 
 我第一次通关的时候基本没碰拼豆，后来想补全成就，才发现光是弄明白先拼哪张卡就挺费劲。自己打的时候，我都是探索和精通穿插着做，干脆把这套流程写成了工具。
 
@@ -34,6 +34,6 @@ Windows 10 / 11 x64，实测 Windows 11。把 ZIP **全部解压**到任意文�
 
 ## 友情链接
 
-[InFalsusPerfPatch · In Falsus 性能修复](https://github.com/nanagokyuu/InFalsusPerfPatch)　移动鼠标掉帧、打 BOSS 卡顿的话，可以看看这个项目。拼豆工坊可以独立使用。
+[InFalsusPerfPatch · In Falsus 性能修复](https://github.com/nanagokyuu/InFalsusPerfPatch)　移动鼠标掉帧、打 BOSS 卡顿的话，可以看看这个项目。小助手可以独立使用。
 
 非官方工具。原创代码采用 [MIT 许可](LICENSE)。[从源码运行和打包](docs/guide.md#从源码运行)　·　[第三方组件](docs/third-party.md)
