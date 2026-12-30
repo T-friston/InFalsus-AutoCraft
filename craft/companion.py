@@ -2,6 +2,7 @@
 
 import ctypes
 import os
+import time
 
 from PIL import ImageChops, ImageStat
 from PySide6.QtCore import QPoint, QRect, QSize, Qt
@@ -9,8 +10,8 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .board import tile_icon
-from .encounter import forecast
-from .model import COLORS, NAMES, TASKS, route, title
+from .encounter import advice, forecast, recommend
+from .model import COLORS, NAMES, SHAPES, TASKS, route, title
 from .recall import POOLS, drops, gives
 
 # 第三章中覆盖该颜色全部三档粒子的单色回想。
@@ -21,6 +22,13 @@ FARMS = {
     "b": "牵制",
     "p": "高亢鼓噪的心",
 }
+
+
+def shape_name(k):
+    count = len(SHAPES[k])
+    straight = k in {"p3", "r7", "y7", "g7", "b7", "p7"}
+    form = "直" if straight else "弯" if count == 3 else ""
+    return f"{NAMES[k[0]]}色{'一二三四五六七八'[count - 1]}格{form}豆"
 
 
 def picture(im):
@@ -93,7 +101,13 @@ class Companion(QWidget):
         self.near = 0
         self.color = "r"
         self.page = 0
-        self.view = "明细"
+        self.view = "概览"
+        self.place_handler = None
+        self.notice = ""
+        self.detail = ""
+        self.tolerance = 10
+        self.recall = ""
+        self.recall_until = 0
         self.quantity = 50
         self.stock = None
         self.done = frozenset()
@@ -106,6 +120,11 @@ class Companion(QWidget):
         QLabel#fine {font-size:12px;color:#a5beca;}
         QLabel#headline {font-size:16px;font-weight:600;color:#f6fbff;}
         QLabel#metric {font-size:17px;color:#85e8d3;font-weight:600;}
+        QLabel#caution {font-size:18px;font-weight:600;color:#ffd093;}
+        QLabel#good, QLabel#weak {background:#113a3b; color:#96efdc; font-size:14px; border-radius:5px; padding:6px;}
+        QLabel#weak {background:#3b2b26;color:#ffd093;}
+        QPushButton#link {background:transparent; border:0; font-size:12px;color:#9fc5d4;padding:2px;}
+        QPushButton#link:hover {background:#162d3c;}
         QLabel#warning {color:#ffbf91;}
         QPushButton {background:#162d3c;border:1px solid #244254; border-radius:5px;padding:5px 3px;min-height:17px;}
         QPushButton:hover {background:#294b5e;border-color:#6bafbe;}
@@ -169,6 +188,9 @@ class Companion(QWidget):
         return w
 
     def select(self, key):
+        self.detail = ""
+        self.chapter = 0
+        self.view = "概览"
         self.active = key
         self.page = 0
         self.render()
@@ -201,6 +223,8 @@ class Companion(QWidget):
         return self.folded or self.play_fold
 
     def fold(self):
+        if self.frame and self.frame.scene == "自动摆放":
+            return
         self.folded = not self.is_folded
         self.play_fold = False
         self.render()
@@ -210,6 +234,9 @@ class Companion(QWidget):
             return
         dx = self.game.width()
         dy = self.game.height()
+        if self.frame and self.frame.scene == "自动摆放":
+            self.move(self.game.topLeft() + QPoint(5, 5))
+            return
         if requested is not None:
             offset = requested - self.game.topLeft()
             self.position = (
@@ -225,11 +252,30 @@ class Companion(QWidget):
         )
 
     def present(self, frame, rect, screen):
-        if not self.frame or self.frame.scene != frame.scene:
+        if (
+            not self.frame
+            or self.frame.scene != frame.scene
+            or self.frame.key != frame.key
+            or self.frame.plan != frame.plan
+        ):
+            self.detail = ""
+            self.near = 0
             self.play_fold = frame.scene == "演奏"
         if frame.scene != "选曲" or not self.frame or self.frame.text != frame.text:
             self.which = ""
             self.chapter = 0
+        if frame.scene == "选曲":
+            name = frame.text.partition("  ·  ")[2]
+            self.recall = name if name in POOLS else ""
+            self.recall_until = time.monotonic() + 5
+        elif frame.scene == "配卡":
+            if time.monotonic() > self.recall_until:
+                self.recall = ""
+            self.recall_until = time.monotonic() + 5
+        elif frame.scene != "游戏":
+            self.recall = ""
+        if not frame.loadout and frame.scene == "配卡":
+            self.detail = ""
         self.frame = frame
         # 未收录曲目的文字可能完全一样。新图变化时再更新，避免背景动画打断点击。
         if frame.detail and self.active in ("跟随", "战前"):
@@ -277,7 +323,7 @@ class Companion(QWidget):
                 )
                 u.SetWindowDisplayAffinity(handle, 0x11)
             self.show()
-            self.relocate()
+            self.fit_height()
 
     def render(self):
         f = self.frame
@@ -307,7 +353,16 @@ class Companion(QWidget):
             box = QVBoxLayout(self.page_widget)
             box.setContentsMargins(0, 2, 0, 2)
             box.setSpacing(7)
-            if self.active == "库存":
+            running = f.scene == "自动摆放"
+            for btn in self.nav.values():
+                btn.setVisible(not running)
+            for btn in (self.small, self.big, self.collapse):
+                btn.setVisible(not running)
+            if running:
+                self.setFixedWidth(172)
+                self.handle.setText("正在摆放豆子")
+                self.button(box, "停止摆放", self.guide.stop.set, "primary")
+            elif self.active == "库存":
                 self.inventory(box)
             elif self.active == "战前" or (
                 self.active == "跟随" and f.scene in ("配卡", "选曲")
@@ -330,18 +385,31 @@ class Companion(QWidget):
                 self.label(
                     box, f"精通  {len(self.done)} / {len(TASKS)}      库存  {total}"
                 )
-                self.label(box, "进入制成页看落点，进入装备配置看胜算。", "fine")
+                self.label(
+                    box,
+                    "想拼豆就打开「配方」。想看能不能赢，点选曲页的「装备配置」。",
+                    "fine",
+                )
             self.page_widget.show()
-        self.layout().activate()
-        self.setFixedHeight(
-            41
-            if self.is_folded
-            else max(
-                self.layout().minimumSize().height(),
-                self.layout().totalHeightForWidth(self.width()),
-                self.layout().sizeHint().height(),
+        self.fit_height()
+
+    def fit_height(self):
+        # 隐藏时 Qt 不计算折行和按钮的大小。窗口首次显示后按实际宽度再量一次。
+        layout = self.layout()
+        self.body.invalidate()
+        layout.invalidate()
+        layout.activate()
+        if self.is_folded:
+            height = 41
+        elif self.frame and self.frame.scene == "自动摆放":
+            height = 87
+        else:
+            height = max(
+                layout.minimumSize().height(),
+                layout.totalHeightForWidth(self.width()),
+                layout.sizeHint().height(),
             )
-        )
+        self.setFixedHeight(height)
         self.relocate()
 
     def step(self, delta):
@@ -358,53 +426,103 @@ class Companion(QWidget):
 
     def crafting(self, box):
         f, g = self.frame, self.guide
+        if self.notice:
+            self.label(box, self.notice, "title")
+            self.button(box, "知道了", self.clear_notice)
+            return
         if not f.plan:
             if f.scene == "拼豆":
                 self.label(box, f.text, "warning")
+            elif f.scene == "配方":
+                self.label(box, f.text, "headline")
+                self.label(box, "选中这张卡，点「制成」看第一颗放哪儿。")
+            elif self.next_key:
+                self.label(box, "下一张先拼", "fine")
+                self.label(box, title(self.next_key), "headline")
+                self.label(box, "去「配方」选这张卡，点「制成」。")
             else:
-                self.label(box, "推荐精通", "fine")
-                self.label(
-                    box,
-                    f.text
-                    if f.scene == "配方"
-                    else title(self.next_key)
-                    if self.next_key
-                    else "精通已完成",
-                    "headline",
-                )
-                self.label(box, "打开卡牌制成页后，白点指示落点。", "fine")
-            if self.next_key:
-                self.label(
-                    box, f"参考摆法需要 {len(TASKS[self.next_key]['plan'])} 颗粒子"
-                )
+                self.label(box, "精通已完成，可以任选一张练习。", "headline")
             return
-        self.label(box, title(f.key), "headline")
         k = f.plan[g.step][0]
+        self.label(
+            box, title(f.key) + ("   ·   练习" if f.key in self.done else ""), "fine"
+        )
+        if self.detail == "确认摆放":
+            self.label(box, "从空棋盘自动拼完？", "headline")
+            self.label(
+                box, "先把棋盘缩到最小，粒子栏选「全部」，按色彩升序翻到第一页。"
+            )
+            self.label(
+                box,
+                f"只摆 {len(f.plan)} 颗豆子，停在「制成」前。已经摆过的棋盘不能接着拼。",
+                "fine",
+            )
+            row = self.row(box)
+            self.button(row, "返回", self.show_detail)
+            self.button(row, "开始摆放", self.place, "primary")
+            return
         row = self.row(box)
         icon = self.label(row, "")
-        icon.setPixmap(tile_icon(k).pixmap(QSize(60, 47)))
+        icon.setFixedWidth(79)
+        icon.setPixmap(tile_icon(k).pixmap(QSize(74, 60)))
+        desc = shape_name(k)
         self.label(
-            row, f"{NAMES[k[0]]}色 {k[1]} 号    {g.step + 1} / {len(f.plan)}", "metric"
+            row, f"第 {g.step + 1} 步，共 {len(f.plan)} 步\n放{desc}", "headline"
         )
-        count = f"库存 {self.stock.counts[k]} 颗" if self.stock else "库存待同步"
-        self.label(
-            box,
-            ("练习  ·  " if f.key in self.done else "")
-            + count
-            + "    白点对准粒子中心",
-            "fine",
-        )
+        if self.stock and not self.stock.counts[k]:
+            self.label(
+                box, f"存档里没有这颗豆子。去第三章刷「{FARMS[k[0]]}」。", "warning"
+            )
+        elif g.markers:
+            self.label(box, "把这颗豆子的中心对准棋盘上的白点。")
+        else:
+            self.label(box, "点「显示标记」就能看到放哪儿。", "fine")
         row = self.row(box)
         self.button(row, "上一步", lambda: self.step(-1)).setEnabled(g.step > 0)
         if g.step + 1 < len(g.plan):
             self.button(row, "下一步", lambda: self.step(1), "primary")
         else:
-            self.button(row, "回到第一步", lambda: self.step(-len(g.plan)), "primary")
-        row = self.row(box)
-        self.button(row, "单步" if g.full else "全部落点", lambda: self.toggle("full"))
-        self.button(
-            row, "隐藏标记" if g.markers else "显示标记", lambda: self.toggle("markers")
+            self.button(row, "从头看", lambda: self.step(-len(g.plan)), "primary")
+        self.button(row, "自动拼完", lambda: self.show_detail("确认摆放")).setEnabled(
+            self.place_handler is not None
         )
+        if self.detail == "提示":
+            row = self.row(box)
+            self.button(
+                row, "单步" if g.full else "全部落点", lambda: self.toggle("full")
+            )
+            self.button(
+                row,
+                "隐藏标记" if g.markers else "显示标记",
+                lambda: self.toggle("markers"),
+            )
+            if self.stock:
+                self.label(
+                    box,
+                    f"{NAMES[k[0]]}色 {k[1]} 号还剩 {self.stock.counts[k]} 颗。",
+                    "fine",
+                )
+        self.button(
+            box,
+            "收起提示设置" if self.detail == "提示" else "提示设置",
+            lambda: self.show_detail("" if self.detail == "提示" else "提示"),
+            "link",
+        )
+
+    def place(self):
+        f = self.frame
+        if (
+            self.detail == "确认摆放"
+            and f
+            and f.plan
+            and self.place_handler is not None
+        ):
+            self.detail = ""
+            self.place_handler(f)
+
+    def clear_notice(self):
+        self.notice = ""
+        self.render()
 
     def pick_recall(self, chapter=0, name=""):
         self.chapter = chapter
@@ -432,7 +550,7 @@ class Companion(QWidget):
         self.label(box, song, "headline")
         if f.detail:
             for i, im in enumerate(f.detail):
-                if i == 0 and "当前曲目" not in song:
+                if (i == 0 and "当前曲目" not in song) or (i == 1 and name in POOLS):
                     continue
                 pic = self.label(box, "")
                 pic.setPixmap(
@@ -467,8 +585,11 @@ class Companion(QWidget):
                     )
         else:
             self.button(box, "点选回想，核对掉落", lambda: self.pick_recall(1))
-        self.label(box, "点游戏右下的「装备配置」查看胜算。")
-        self.label(box, "「开始」会直接进入演奏。", "fine")
+        self.label(box, "想知道能不能赢？点右下的「装备配置」。")
+
+    def show_detail(self, kind=""):
+        self.detail = kind
+        self.render()
 
     def battle(self, box):
         f = self.frame
@@ -476,70 +597,110 @@ class Companion(QWidget):
             if f.scene == "选曲":
                 self.song(box)
             elif f.scene == "配卡":
-                self.label(box, "正在读取双方攻防", "headline")
-                self.label(
-                    box, "等数值稳定，移开遮挡。读不全时不沿用上一套卡。", "fine"
-                )
+                self.label(box, "正在看这套卡能不能赢", "headline")
+                self.label(box, "请让上下两组总攻防都露出来。", "fine")
             else:
-                self.label(box, "等你打开卡牌配置", "headline")
-                self.label(box, "进入有双方总攻防的画面，换卡后自动重算。", "fine")
+                self.label(box, "想知道能不能赢？", "headline")
+                self.label(box, "选好歌和回想，点右下角的「装备配置」。")
             return
         v = f.loadout
         z = forecast(v, self.near)
-        self.label(box, v.mode + "    " + (v.song or "当前配置"), "fine")
-        self.label(box, "遭遇   ·   " + z.result, "headline")
-        self.label(
-            box,
-            f"我方    攻 {v.attack:,}    防 {v.defense:,}\n对手    攻 {v.enemy_attack:,}    防 {v.enemy_defense:,}",
-        )
-        if z.output <= 1:
-            self.label(box, f"输出所需基础分  ≥  {z.score:,}", "metric")
-        if z.misses >= 0:
-            line = (
-                f"BREAK ≤ {z.misses:,} / {z.notes:,}"
-                if v.notes
-                else f"BREAK 占比 ≤ {z.misses / 100:.2f}%"
-            )
-            self.label(box, line, "metric")
-        if v.notes and z.misses >= 0:
-            near = (v.notes * self.near + 99) // 100
+        a = advice(v, self.near, self.tolerance)
+        if self.detail == "计算":
+            self.button(box, "‹  返回战前建议", self.show_detail)
+            self.label(box, "只估算能否赢下遭遇", "headline")
             self.label(
                 box,
-                f"按 {near} 个 NEAR，至少 {v.notes - near - z.misses} 个 EXACT。",
-                "fine",
+                f"我方    攻 {v.attack:,}    防 {v.defense:,}\n对手    攻 {v.enemy_attack:,}    防 {v.enemy_defense:,}",
             )
-        if z.limit >= 0:
+            if z.output <= 1:
+                self.label(box, f"打倒对手需要约 {z.score:,} 基础分")
+            else:
+                self.label(box, "全打准也要靠共鸣或技能补伤害。", "warning")
+            self.label(box, "预计有多少音符只打到 NEAR？", "fine")
+            row = self.row(box)
+            for n in (0, 5, 10, 20):
+                self.button(
+                    row,
+                    f"{n}%",
+                    lambda n=n: self.set_near(n),
+                    "on" if n == self.near else "",
+                )
+            if z.misses >= 0:
+                if v.notes:
+                    near = (v.notes * self.near + 99) // 100
+                    self.label(box, f"遭遇最多漏 {z.misses:,} 个音符", "metric")
+                    self.label(
+                        box,
+                        f"共 {z.notes:,} 个音符。按 {near} 个 NEAR 算，至少要有 {z.notes - near - z.misses} 个 EXACT。",
+                    )
+                else:
+                    self.label(
+                        box, f"遭遇最多漏 {z.misses / 100:.2f}% 的音符", "metric"
+                    )
+            elif z.limit < 0:
+                self.label(box, "即使不漏键，防御也不够。", "warning")
+            elif z.output <= 1:
+                self.label(box, "这时攻击不够。要打得更准，或换卡。", "warning")
+            self.label(
+                box, "没算技能、共鸣和额外加分。歌曲能否通关还要看漏键的时机。", "fine"
+            )
+            return
+        if self.detail == "换卡":
+            self.button(box, "‹  返回战前建议", self.show_detail)
+            self.label(box, "推荐配卡", "headline")
+            self.label(box, "你通常会漏掉多少音符？", "fine")
+            row = self.row(box)
+            for n in (5, 10, 20):
+                self.button(
+                    row,
+                    f"{n}%",
+                    lambda n=n: self.set_tolerance(n),
+                    "on" if n == self.tolerance else "",
+                )
+            self.label(box, recommend(v, a), "title")
+            for name, actual, target in (
+                ("攻击", v.attack, a.target_attack),
+                ("防御", v.defense, a.target_defense),
+            ):
+                gap = target - actual
+                line = self.row(box)
+                self.label(line, f"{name}目标   {target:,}")
+                self.label(
+                    line,
+                    f"还差 {gap:,}" if gap > 0 else "已达到",
+                    "warning" if gap > 0 else "fine",
+                )
             self.label(
                 box,
-                f"生存要求    BREAK 占比 < {min(100, z.survival * 100):.2f}%"
-                if z.survival <= 1
-                else "按基础伤害，防御足以撑完整首。",
+                f"按 {self.near}% NEAR 估算。换卡后会重新看总攻防，技能效果另算。",
                 "fine",
             )
-        self.label(box, "估计 NEAR 占比  ·  其余按 EXACT 计算", "fine")
+            return
+        self.label(box, a.title, "metric" if z.misses * 20 >= z.notes else "caution")
+        if self.recall:
+            self.label(box, "回想    " + self.recall, "fine")
+        if v.song:
+            self.label(box, "歌曲    " + v.song, "fine")
         row = self.row(box)
-        for n in (0, 5, 10, 20):
-            self.button(
+        for name, grade in (("攻击", a.attack), ("防御", a.defense)):
+            badge = self.label(
                 row,
-                f"{n}%",
-                lambda n=n: self.set_near(n),
-                "on" if n == self.near else "",
+                name + "   " + grade,
+                "good" if grade in ("充足", "够用") else "weak",
             )
-        self.label(
-            box,
-            "只算遭遇，未计技能、共鸣或额外加分。",
-            "fine",
-        )
-        self.label(
-            box,
-            "歌曲另算   ·   连续漏键仍可能失败。"
-            + (
-                f"迷失槽每漏 1 个约需 {(v.notes + 99) // 100} 个 EXACT 补回。"
-                if v.notes
-                else ""
-            ),
-            "warning",
-        )
+            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label(box, a.action, "headline")
+        self.label(box, "打歌还要看漏键情况，尽量别连续漏。", "fine")
+        if self.near:
+            self.label(box, f"已按 {self.near}% NEAR 估算", "fine")
+        row = self.row(box)
+        self.button(row, "推荐配卡", lambda: self.show_detail("换卡"), "primary")
+        self.button(row, "查看详细计算", lambda: self.show_detail("计算"))
+
+    def set_tolerance(self, n):
+        self.tolerance = n
+        self.render()
 
     def set_near(self, n):
         self.near = n
@@ -554,15 +715,58 @@ class Companion(QWidget):
             return
         keys = set(TASKS) - self.done
         counts, need, short = self.stock.summary(keys)
-        self.label(
-            box,
-            f"{sum(counts.values()):,} / 9,999    ·    余下精通缺 {sum(short.values())} 颗",
-            "headline",
-        )
+        if self.view == "概览":
+            if short:
+                ordered = sorted(short, key=lambda k: (-short[k], k))
+                first = ordered[0]
+                c = first[0]
+                row = self.row(box)
+                icon = self.label(row, "")
+                icon.setPixmap(tile_icon(first).pixmap(QSize(60, 49)))
+                icon.setFixedWidth(64)
+                self.label(
+                    row,
+                    f"还缺 {short[first]} 颗{NAMES[c]}色 {first[1]} 号豆",
+                    "headline",
+                )
+                self.label(box, f"去第三章刷「{FARMS[c]}」", "title")
+                self.label(
+                    box,
+                    f"剩下的精通需要 {need[first]} 颗，手上有 {counts[first]} 颗。",
+                    "fine",
+                )
+                if len(short) > 1:
+                    self.button(
+                        box,
+                        f"查看全部缺料（{len(short)} 种）",
+                        lambda: self.switch("缺口"),
+                    )
+            else:
+                self.label(box, "豆子够用了" if keys else "精通已全部完成", "metric")
+                self.label(
+                    box,
+                    "按参考摆法，能拼完剩下的精通。"
+                    if keys
+                    else "没有需要预留的精通材料。",
+                    "fine",
+                )
+            self.label(
+                box,
+                f"库存共 {sum(counts.values()):,} 颗，还能装 {9999 - sum(counts.values()):,} 颗。",
+                "fine",
+            )
+            row = self.row(box)
+            self.button(row, "查看全部库存", lambda: self.switch("明细"), "primary")
+            self.button(row, "整理多余豆子", lambda: self.switch("整理"))
+            return
         row = self.row(box)
+        self.button(row, "‹ 概览", lambda: self.switch("概览"))
         for v in ["明细", "缺口", "整理"]:
             self.button(
-                row, v, lambda v=v: self.switch(v), "on" if v == self.view else ""
+                row,
+                {"明细": "全部", "缺口": "缺什么", "整理": "整理"}[v],
+                lambda v=v: self.switch(v),
+                "on" if v == self.view else "",
             )
         if self.view == "明细":
             row = self.row(box)
@@ -618,7 +822,7 @@ class Companion(QWidget):
             self.button(row, "+10", lambda: self.amount(10))
             self.button(row, "+100", lambda: self.amount(100))
             picks = self.stock.organize(keys, self.quantity)
-            self.label(box, f"建议清理 {sum(picks.values())} 颗  ·  从低效能开始")
+            self.label(box, f"可整理 {sum(picks.values())} 颗，只列清单，不会删除。")
             for (k, v), n in list(picks.items())[self.page * 6 : self.page * 6 + 6]:
                 row = self.row(box)
                 icon = self.label(row, "")
@@ -628,7 +832,7 @@ class Companion(QWidget):
             self.pager(box, len(picks))
             self.label(
                 box,
-                "保护余下精通用量，另留每种 10 颗。跳过高效能、稀有和带特性的粒子。只列清单，不删除。",
+                "先预留精通用量和每种 10 颗，再挑效能低的普通豆子。",
                 "fine",
             )
         self.label(box, "本机存档  ·  游戏存盘后更新", "fine")

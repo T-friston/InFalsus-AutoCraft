@@ -1,7 +1,8 @@
 """用离屏 Qt 点击小窗，不启动游戏，也不发送系统鼠标事件。"""
 
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
@@ -9,9 +10,10 @@ from PySide6.QtWidgets import QApplication, QLabel, QPushButton
 
 from craft.board import Guide
 from craft.encounter import Loadout
-from craft.model import TASKS
+from craft.model import TASKS, index
 from craft.stock import Stock
-from craft.tracking import Frame
+from craft.tracking import Frame, Pose
+from craft.workbench import Studio
 
 
 class CompanionUiTests(unittest.TestCase):
@@ -75,18 +77,71 @@ class CompanionUiTests(unittest.TestCase):
         self.assertFalse(self.hud.is_folded)
         self.assertEqual(self.hud.settings(), state)
 
+    def test_placement_confirmation_and_cancel(self):
+        self.hud.place_handler = Mock()
+        self.present("拼豆", key="0.2", plan=TASKS["0.2"]["plan"])
+        self.click("自动拼完")
+        self.hud.place_handler.assert_not_called()
+        self.click("返回")
+        self.hud.place_handler.assert_not_called()
+        self.click("自动拼完")
+        self.click("开始摆放")
+        self.hud.place_handler.assert_called_once_with(self.hud.frame)
+        self.guide.stop = Mock()
+        self.present("自动摆放")
+        self.assertLess(self.hud.height(), 100)
+        self.click("停止摆放")
+        self.guide.stop.set.assert_called_once()
+        self.hud.notice = "已摆完，核对好后再点「制成」。"
+        self.present("拼豆", key="0.2", plan=TASKS["0.2"]["plan"])
+        self.assertGreaterEqual(self.hud.height(), self.hud.minimumSizeHint().height())
+        self.click("知道了")
+        self.assertFalse(self.hud.notice)
+
+    def test_all_reference_plans_enter_placement_only(self):
+        guide = SimpleNamespace(foreground=lambda: True, panel=self.hud)
+        host = SimpleNamespace(guide=guide, busy=False, closing=False, launch=Mock())
+        for key, task in TASKS.items():
+            host.i = index(key)
+            host.key = key
+            host.active_plan = lambda t=task: t["plan"]
+            f = Frame(
+                "拼豆",
+                key=key,
+                plan=tuple(task["plan"]),
+                pose=Pose(host.i, 640, 360, 19.2),
+            )
+            self.hud.frame = f
+            Studio.place_from_hud(host, f)
+            host.launch.assert_called_once_with(
+                "小窗摆放", plan=list(map(tuple, task["plan"])), request=f
+            )
+            host.launch.reset_mock()
+        f.pose = Pose(host.i, 640, 360, 32)
+        Studio.place_from_hud(host, f)
+        host.launch.assert_not_called()
+        self.assertIn("缩到最小", self.hud.notice)
+
     def test_switching_and_clearing_results(self):
         self.present("配卡", loadout=Loadout(32047, 15561, 3150, 3225, notes=1246))
+        self.assertNotIn("1,120", self.labels())
+        self.assertIn("预计轻松获胜", self.labels())
+        self.click("推荐配卡")
+        self.assertIn("保留这套", self.labels())
+        self.click("‹  返回战前建议")
+        self.click("查看详细计算")
         self.assertIn("1,120", self.labels())
         self.click("5%")
         self.assertIn("1,089", self.labels())
         self.present("配卡")
         self.assertNotIn("1,089", self.labels())
         self.click("库存")
-        self.click("整理")
+        self.assertIn("还缺", self.labels())
+        self.assertIn("去第三章", self.labels())
+        self.click("整理多余豆子")
         self.click("+10")
         self.assertEqual(self.hud.quantity, 60)
-        self.click("缺口")
+        self.click("缺什么")
         self.assertIn("第三章", self.labels())
         self.present("选曲", "当前曲目  ·  当前回想")
         self.assertEqual(self.hud.active, "库存")
@@ -99,6 +154,7 @@ class CompanionUiTests(unittest.TestCase):
         self.assertFalse(self.hud.which)
         self.click("下一步")
         self.assertEqual(self.guide.step, 1)
+        self.click("提示设置")
         self.click("全部落点")
         self.assertTrue(self.guide.full)
         self.click("隐藏标记")

@@ -43,7 +43,7 @@ from PySide6.QtWidgets import (
 from .automatic import QueuePlayer, matches, planned
 from .board import INK, Board, Guide, symbol, tile_icon
 from .desktop import targets
-from .encounter import analyze, forecast
+from .encounter import advice, analyze, forecast
 from .model import (
     BOARDS,
     COLORS,
@@ -68,7 +68,7 @@ from .model import (
 from .panels import Metrics, Portrait
 from .planning import battle, cleanup, materials
 from .stock import read_stock
-from .tracking import Tracker, watch
+from .tracking import Frame, Tracker, locate, watch
 
 
 def layout(parent=None, h=False, pad=0, gap=10):
@@ -255,6 +255,7 @@ class Studio(QMainWindow):
         self.busy = False
         self.stop = threading.Event()
         self.guide = Guide()
+        self.guide.panel.place_handler = self.place_from_hud
         self.hud_enabled = True
         self.hud_stop = None
         self.hud_config = None
@@ -1037,7 +1038,7 @@ class Studio(QMainWindow):
         self.hudboard = widget(guide, Board(), 1)
         label(
             guide,
-            "打开助手后，游戏在前台就会显示小窗。拖动标题栏换位置，点右上角收起。小窗不会替你点击或消耗材料。",
+            "打开助手后，游戏在前台就会显示小窗。拖动标题栏换位置，点右上角收起。点「自动拼完」只摆豆子，不点制成。",
             "muted",
             True,
         )
@@ -1063,10 +1064,16 @@ class Studio(QMainWindow):
             "tip",
             True,
         )
-        label(right, "以下可手动校正，用于估算共鸣效果。", "muted", True)
+        self.advanced = QWidget()
+        self.detail_button = button(right, "查看详细计算", self.toggle_calculation)
+        right.addWidget(self.advanced)
+        self.advanced.hide()
+        details = layout(self.advanced)
+        self.baseline = label(details, "", "muted", True)
+        label(details, "以下可手动校正，用于估算共鸣效果。", "muted", True)
         grid = QGridLayout()
         grid.setSpacing(12)
-        right.addLayout(grid)
+        details.addLayout(grid)
         self.fields = []
         for i, t in enumerate(
             [
@@ -1086,15 +1093,20 @@ class Studio(QMainWindow):
             grid.addWidget(s, a * 2 + 1, b)
             s.valueChanged.connect(self.calculate)
         self.result = label(
-            right, "输入双方攻防和总音符数，估算可承受的 BREAK 数。", "tip", True
+            details, "输入双方攻防和总音符数，估算可承受的 BREAK 数。", "tip", True
         )
         label(
-            right,
+            details,
             "按五段均分、每段约八成共鸣估算。忽略双方技能、回复和额外伤害。结果不能保证通关，进度条模式不适用。",
             "muted",
             True,
         )
         right.addStretch()
+
+    def toggle_calculation(self):
+        show = self.advanced.isHidden()
+        self.advanced.setVisible(show)
+        self.detail_button.setText("收起详细计算" if show else "查看详细计算")
 
     def open_shot(self):
         file = QFileDialog.getOpenFileName(
@@ -1119,6 +1131,7 @@ class Studio(QMainWindow):
         except (OSError, ValueError, Image.DecompressionBombError):
             self.live_result.setText("没有读全四项总攻防。请选择完整的 16∶9 配卡截图。")
             self.last_reading = None
+            self.baseline.clear()
             for field in self.fields:
                 field.setValue(0)
             return False
@@ -1127,7 +1140,11 @@ class Studio(QMainWindow):
 
     def show_battle(self, v, origin):
         z = forecast(v)
-        msg = f"{origin}   {v.song or v.mode}   ·   {z.result}"
+        a = advice(v)
+        self.live_result.setText(
+            f"{origin}   {v.song or '当前配卡'}   ·   {a.title}\n攻击{a.attack}    防御{a.defense}\n{a.action}打歌时别连续漏键。"
+        )
+        msg = "只估算能否打赢对手。"
         if z.output <= 1:
             msg += f"\n不计共鸣，输出需基础分 ≥ {z.score:,}"
         if z.misses >= 0:
@@ -1137,7 +1154,7 @@ class Studio(QMainWindow):
                 else f"\n零 NEAR 时 BREAK 占比 ≤ {z.misses / 100:.2f}%"
             )
         msg += "\n只估算遭遇，未计技能和额外加分。"
-        self.live_result.setText(msg)
+        self.baseline.setText(msg)
         self.last_reading = v
         for w, x in zip(
             self.fields,
@@ -1392,7 +1409,31 @@ class Studio(QMainWindow):
                 return
         self.launch(mode, plan=plan)
 
-    def launch(self, mode, keys=None, file=None, plan=None):
+    def place_from_hud(self, frame):
+        panel = self.guide.panel
+        if self.busy or self.closing or frame is not panel.frame:
+            return
+        try:
+            if (
+                not self.guide.foreground()
+                or not frame.pose
+                or frame.key != self.key
+                or frame.pose.board != self.i
+            ):
+                raise ValueError("没看清当前卡，请重新打开制成页。")
+            if abs(frame.pose.unit - 19.2) > 0.5:
+                raise ValueError("先把棋盘缩到最小，再点自动拼完。")
+            plan = list(map(tuple, frame.plan))
+            if not plan or plan != list(map(tuple, self.active_plan())):
+                raise ValueError("方案已经变化，请重新核对。")
+            targets(self.i, plan, TASKS[frame.key]["center"])
+        except ValueError as ex:
+            panel.notice = str(ex)
+            panel.render()
+            return
+        self.launch("小窗摆放", plan=plan, request=frame)
+
+    def launch(self, mode, keys=None, file=None, plan=None, request=None):
         if self.busy:
             return
         if os.name != "nt":
@@ -1405,7 +1446,11 @@ class Studio(QMainWindow):
         self.busy = True
         self.stop.clear()
         self.overlaybtn.setEnabled(False)
-        self.hudstate.setText("自动任务期间暂停小窗，结束后自动恢复。")
+        self.hudstate.setText(
+            "正在按小窗里的方案摆放，点「停止摆放」可中止。"
+            if request is not None
+            else "自动任务期间暂停小窗，结束后自动恢复。"
+        )
         self.runbutton.setText("停止任务")
         self.overlaybtn.setText("停止")
         self.list.setDragEnabled(False)
@@ -1419,9 +1464,33 @@ class Studio(QMainWindow):
             self.high.isChecked() and self.stack.currentIndex() == 2,
         )
 
+        if request is not None:
+            high = False
+            self.guide.begin(self.stop)
+            self.guide.present(Frame("正在摆放", request.bounds, scene="自动摆放"))
+
         def work():
             result = None
             try:
+                if request is not None:
+                    player = QueuePlayer(self.stop, self.message.emit)
+                    for _ in range(2):
+                        player.wait(0.22)
+                        im = player.capture()
+                        if request.bounds != player.bounds or not matches(im, "棋盘"):
+                            raise InterruptedError(
+                                "画面变了，已停止。请重新打开制成页。"
+                            )
+                        current = locate(im)
+                        if (
+                            not current
+                            or current.board != i
+                            or abs(current.unit - 19.2) > 0.5
+                        ):
+                            raise InterruptedError("请核对卡名并把棋盘缩到最小。")
+                    player.run(i, plan, TASKS[key]["center"], False, False)
+                    result = "已摆完，核对好后再点「制成」。"
+                    return
                 self.message.emit(f"{mode}已就绪，等待切到游戏对应界面，Esc 取消")
                 end = time.monotonic() + 60
                 last = None
@@ -1457,7 +1526,10 @@ class Studio(QMainWindow):
                 else:
                     player.run(i, plan, TASKS[key]["center"], high, mode == "检查")
             except (OSError, ValueError, RuntimeError, ctypes.ArgumentError) as ex:
-                self.message.emit("中止   " + str(ex))
+                if request is not None:
+                    result = "已停止摆放。" if self.stop.is_set() else str(ex)
+                else:
+                    self.message.emit("中止   " + str(ex))
             finally:
                 self.finished.emit(result)
 
@@ -1550,9 +1622,17 @@ class Studio(QMainWindow):
         self.sync_stock()
         if frame.loadout is not None and frame.loadout != self.last_reading:
             self.show_battle(frame.loadout, "游戏")
-        if frame.scene == "配卡" and not frame.loadout and frame.bounds:
+        if (
+            frame.scene == "配卡"
+            and not frame.loadout
+            and frame.bounds
+            and self.last_reading is not None
+        ):
             self.last_reading = None
-            self.live_result.setText("当前配卡总数未读全，等待稳定画面。")
+            self.live_result.setText("等上下两组攻防都显示出来，再判断能不能赢。")
+            self.baseline.clear()
+            for field in self.fields:
+                field.setValue(0)
         if frame.card is not None:
             from PySide6.QtGui import QImage, QPixmap
 
@@ -1581,6 +1661,10 @@ class Studio(QMainWindow):
         self.guide.present(frame)
 
     def end(self, result):
+        from_panel = self.mode == "小窗摆放"
+        if from_panel:
+            self.guide.finish()
+            self.guide.panel.notice = result or "已停止，请核对棋盘。"
         self.mode = ""
         self.hudselect.setEnabled(True)
         self.source.setEnabled(True)
@@ -1602,6 +1686,9 @@ class Studio(QMainWindow):
             self.chosen -= self.done
             self.rebuild()
             self.render()
+
+        if from_panel and not self.closing and self.hud_enabled:
+            self.start_hud()
 
     def cancel(self):
         if self.focused:

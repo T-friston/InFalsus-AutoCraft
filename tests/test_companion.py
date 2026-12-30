@@ -6,7 +6,7 @@ import unittest
 from PIL import Image
 
 from craft.companion import FARMS
-from craft.encounter import Loadout, analyze, forecast, song_screen
+from craft.encounter import Loadout, advice, analyze, forecast, recommend, song_screen
 from craft.model import TASKS
 from craft.planning import materials
 from craft.recall import POOLS, drops, gives, match_recall
@@ -87,6 +87,28 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual((z.score, z.limit, z.misses), (10063345, 1227, 1120))
         self.assertEqual(forecast(cfg, 5).misses, 1089)
         self.assertLess(forecast(cfg, 10).misses, forecast(cfg, 5).misses)
+
+    def test_plain_advice(self):
+        v = Loadout(32047, 15561, 3150, 3225, notes=1246)
+        a = advice(v)
+        self.assertEqual(a.title, "预计轻松获胜")
+        self.assertIn("不用换卡", a.action)
+        self.assertEqual((a.target_attack, a.target_defense), (3585, 4415))
+        self.assertGreater(advice(v, break_pct=20).target_defense, a.target_defense)
+        self.assertIn("保留", recommend(v, a))
+        weak = Loadout(
+            700,
+            120,
+            100,
+            500,
+            slots=((100, 20), (130, 30), (210, 10), (150, 30), (110, 30)),
+        )
+        self.assertIn("第 3 张防御最低", recommend(weak, advice(weak)))
+        no_slots = Loadout(300, 700, 100, 500)
+        self.assertIn("攻击更高", recommend(no_slots, advice(no_slots)))
+        self.assertNotIn("第", recommend(no_slots, advice(no_slots)))
+        self.assertEqual(advice(Loadout(300, 100, 100, 500)).title, "攻防都需要加强")
+        self.assertEqual(advice(Loadout(700, 100, 100, 500)).defense, "不足")
 
     def test_strict_survival(self):
         self.assertEqual(forecast(Loadout(100, 200, 100, 50, notes=100)).misses, 24)

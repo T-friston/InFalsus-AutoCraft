@@ -18,6 +18,7 @@ class Loadout:
     mode: str = "CONNECT"
     song: str = ""
     notes: int = 0
+    slots: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -59,6 +60,67 @@ def forecast(v, near_pct=0):
     else:
         result = "容错很低，建议换卡"
     return Forecast(result, score, misses, limit, n, d / a, (h - b) / (4 * b))
+
+
+@dataclass(frozen=True)
+class Advice:
+    title: str
+    attack: str
+    defense: str
+    action: str
+    target_attack: int
+    target_defense: int
+
+
+def advice(v, near_pct=0, break_pct=10):
+    """以能承受的漏键数量判断余量。换卡目标按可调整的漏键比例计算。"""
+    z = forecast(v, near_pct)
+    n = z.notes
+    near = math.ceil(n * near_pct / 100)
+    miss = math.ceil(n * break_pct / 100)
+    if miss < 0 or miss + near > n or miss == n:
+        raise ValueError("预计漏键比例过高")
+    needed = 2 * n - near - 2 * miss
+    attack = (2 * v.enemy_defense * n + needed - 1) // needed
+    defense = (v.enemy_attack * (n + 4 * miss)) // n + 1
+    strike = (2 * n * (v.attack - v.enemy_defense) - near * v.attack) // (2 * v.attack)
+
+    def grade(margin):
+        if margin < 0:
+            return "不足"
+        if margin * 20 < n:
+            return "偏低"
+        return "充足" if margin * 5 >= n else "够用"
+
+    if z.limit < 0 and strike < 0:
+        title, action = "攻防都需要加强", "先换防御高的卡，再补攻击。"
+    elif z.limit < 0:
+        title, action = "可能撑不到最后", "先换防御高的卡，减少掉血。"
+    elif strike < 0:
+        title, action = "可能打不倒对手", "优先加攻击，或靠共鸣补伤害。"
+    elif z.misses * 20 < n:
+        stat = "防御" if z.limit <= strike else "攻击"
+        title, action = "能赢，但容易翻车", f"建议换一张{stat}更高的卡。"
+    elif z.misses * 5 < n:
+        title, action = "预计能赢", "可以先用这套，尽量少漏键。"
+    else:
+        title, action = "预计轻松获胜", "不用换卡，正常发挥就好。"
+    return Advice(title, grade(strike), grade(z.limit), action, attack, defense)
+
+
+def recommend(v, a):
+    """只按本次识别的在场卡给换位建议，不假定玩家持有某张卡。"""
+    lack_atk = max(0, a.target_attack - v.attack)
+    lack_def = max(0, a.target_defense - v.defense)
+    if not (lack_atk or lack_def):
+        return "保留这套就好，攻防都够。"
+    if lack_atk and lack_def:
+        return "先补防御，再补攻击。优先换攻防都低的卡。"
+    stat, idx = ("攻击", 0) if lack_atk else ("防御", 1)
+    if len(v.slots) != 5:
+        return f"换上{stat}更高的卡，留意另一项别掉太多。"
+    slot = min(range(5), key=lambda i: (v.slots[i][idx], sum(v.slots[i])))
+    return f"从左数第 {slot + 1} 张{stat}最低，先试换一张{stat}更高的卡。"
 
 
 # 手写 6×7 字形，避免依赖外部 OCR。先忽略千分位，再检查笔画和宽高。
@@ -273,4 +335,18 @@ def analyze(raw, im=None):
         ):
             song += "  ULT 10"
             notes = 1246
-    return Loadout(*numbers, mode, song, notes)
+    slots = ()
+    if raw.width >= 2400:
+        pairs = tuple(
+            tuple(
+                read_number(raw, (a + round(i * 296.2), 873, b + round(i * 296.2), 892))
+                for a, b in ((591, 673), (708, 805))
+            )
+            for i in range(5)
+        )
+        if all(all(pair) for pair in pairs) and all(
+            0.7 * numbers[j] <= sum(row[j] for row in pairs) <= 1.4 * numbers[j]
+            for j in (0, 1)
+        ):
+            slots = pairs
+    return Loadout(*numbers, mode, song, notes, slots)
