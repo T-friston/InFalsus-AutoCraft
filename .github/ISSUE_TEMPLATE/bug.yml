@@ -1,0 +1,30 @@
+name: 使用时遇到问题
+description: 打不开、识别不对、任务停住了，或者推荐结果不对
+title: "[反馈] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先暂停任务。这里是公开页面，别上传存档。截图和日志里有账号、用户名或路径的话，请先打码。
+  - type: input
+    id: version
+    attributes:
+      label: 工坊版本和游戏版本
+      placeholder: 例如 v0.1.0，游戏版本不知道也可以
+  - type: input
+    id: screen
+    attributes:
+      label: Windows 版本、分辨率、显示缩放和窗口模式
+      placeholder: 例如 Windows 11，1920 × 1080，125%，无边框
+  - type: textarea
+    id: details
+    attributes:
+      label: 在哪一步遇到了什么问题？
+      description: 如果在拼豆，请写一下卡名、精通第几项，或者停在哪颗豆子。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 最后几行日志或截图
+      description: 识别问题请尽量保留完整游戏画面。
