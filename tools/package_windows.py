@@ -25,6 +25,11 @@ def package(stage):
         "LICENSE",
         "docs/guide.md",
         "docs/preview.png",
+        "docs/solver.png",
+        "docs/share.png",
+        "docs/drops.png",
+        "docs/battle.png",
+        "docs/workshop.png",
         "docs/suggest.png",
         "docs/goal.png",
         "docs/hint.png",
@@ -37,7 +42,7 @@ def package(stage):
         shutil.copyfile(ROOT / filename, destination)
     notices = app / "docs/licenses"
     shutil.copyfile(Path(sys.base_prefix) / "LICENSE.txt", notices / "Python.txt")
-    for dep in ("pillow", "numpy", "pyinstaller"):
+    for dep in ("pillow", "numpy", "pyinstaller", "highspy"):
         pkg = distribution(dep)
         for f in pkg.files or ():
             if ".dist-info/licenses/" in str(f):

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from craft import exploration as ex
+from craft.budget import estimate_exploration
 from craft.cardstock import Card
 from craft.desktop import targets
 from craft.hero import HERO
@@ -447,6 +448,31 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(set(self.fog), set(range(len(BOARDS))))
         self.assertFalse(any(self.fog.values()))
         self.assertTrue(self.swept)
+
+    def test_budget_matches_replay_without_final_cleanup(self):
+        before = self.stock.copy()
+        forecast = estimate_exploration(self.done, self.fog, self.stock)
+        self.assertFalse(forecast.pending)
+        self.assertGreater(forecast.rounds, 0)
+        self.assertFalse(self.done)
+        self.assertEqual(self.fog, FOG)
+        self.assertEqual(self.stock, before)
+        keys, _ = ex.schedule(list(route()), set(), self.fog)
+        self.player.execute_with_exploration(keys, None, finish_map=False)
+        self.assertEqual(self.done, set(TASKS))
+        self.assertFalse(self.swept)
+        self.assertEqual(before - self.stock, materials(TASKS) + forecast.extra)
+
+    def test_budget_partial_and_already_finished(self):
+        forecast = estimate_exploration(set(TASKS) - {"39.1"}, {}, Counter())
+        self.assertEqual(forecast.pending, {"39.1"})
+        self.assertEqual(forecast.extra, Counter())
+        finished = estimate_exploration(set(TASKS), FOG, self.stock)
+        self.assertEqual(finished.rounds, 0)
+        self.assertFalse(finished.pending)
+        opened = estimate_exploration(set(), dict.fromkeys(FOG, frozenset()), {})
+        self.assertFalse(opened.extra)
+        self.assertFalse(opened.pending)
 
     def test_full_mastery_then_exploration(self):
         self.replay()

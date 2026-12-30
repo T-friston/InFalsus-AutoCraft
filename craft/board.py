@@ -7,6 +7,7 @@ import os
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
+    QCursor,
     QFont,
     QGuiApplication,
     QIcon,
@@ -17,8 +18,9 @@ from PySide6.QtGui import (
     QPolygonF,
     QRadialGradient,
 )
-from PySide6.QtWidgets import QWidget
+from PySide6.QtWidgets import QApplication, QToolButton, QWidget
 
+from .board_paint import paint_editor, paint_grid
 from .model import BOARDS, COLORS, SHAPES, cells, project
 
 INK = dict(zip(COLORS, ["#ec5169", "#eba321", "#13b488", "#4389ec", "#9962e9"]))
@@ -120,7 +122,7 @@ def symbol(name, ink):
     return QIcon(pix)
 
 
-def tile_icon(k):
+def tile_icon(k, dragging=False):
     pix = QPixmap(112, 92)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
@@ -137,7 +139,59 @@ def tile_icon(k):
     p.setPen(QPen(QColor("#323955"), 0.7))
     p.drawEllipse(QPointF(cx, cy), 2, 2)
     p.end()
+    if dragging:
+        return QCursor(
+            pix.scaled(
+                56,
+                46,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            ),
+            round(cx),
+            round(cy),
+        )
     return QIcon(pix)
+
+
+class TileButton(QToolButton):
+    """让按钮保持鼠标捕获，落点和盘内拖动使用同一套预览。"""
+
+    def __init__(self, board, number):
+        super().__init__()
+        self.board = board
+        self.number = number
+        self.press = None
+        self.dragging = False
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.press = event.position()
+            self.dragging = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self.press is None:
+            return super().mouseMoveEvent(event)
+        if (
+            not self.dragging
+            and (event.position() - self.press).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self.dragging = True
+            self.setDown(False)
+            self.board.tray_piece = self.board.piece[0] + str(self.number)
+            self.setCursor(tile_icon(self.board.tray_piece, dragging=True))
+        if self.dragging and self.board.tray_piece:
+            self.board.preview_at(self.board.mapFromGlobal(event.globalPosition()))
+
+    def mouseReleaseEvent(self, event):
+        self.press = None
+        if not self.dragging:
+            return super().mouseReleaseEvent(event)
+        self.dragging = False
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        if self.board.tray_piece:
+            self.board.drop_at(self.board.mapFromGlobal(event.globalPosition()))
 
 
 class Board(QWidget):
@@ -151,7 +205,11 @@ class Board(QWidget):
         self.i = 0
         self.plan = []
         self.hint = self.cursor_hex = self.drag = None
+        self.fit_plan = False
+        self.hidden_tiles = frozenset()
         self.piece = "r1"
+        self.hover_index = self.moving_index = None
+        self.grab_start = self.grab_hex = self.tray_piece = None
         self.home()
         self.setMinimumSize(250, 165)
         if editable:
@@ -166,16 +224,25 @@ class Board(QWidget):
     def load(self, i, plan):
         if i != self.i:
             self.home()
+        if self.editable and (i != self.i or plan != self.plan):
+            self.cancel_drag()
         self.i = i
         self.plan = plan
         self.hint = None
-        self.cursor_hex = None
+        if self.grab_start is None and self.tray_piece is None:
+            self.hover_index = self.cursor_hex = None
         self.update()
 
     def coords(self):
         pts = [
             (q, -(r + q / 2) * 2 / math.sqrt(3)) for q, r, _ in BOARDS[self.i]["map"]
         ]
+        if self.fit_plan:
+            pts.extend(
+                (q, -(r + q / 2) * 2 / math.sqrt(3))
+                for m in self.plan
+                for q, r in cells(m)
+            )
         xs, ys = zip(*pts)
         unit = (
             min(
@@ -190,9 +257,12 @@ class Board(QWidget):
         )
 
     def point(self, ev):
+        return self.snap(ev.position())
+
+    def snap(self, pos):
         u, (x, y) = self.coords()
-        a = (ev.position().x() - x) / u
-        b = (y - ev.position().y()) * math.sqrt(3) / (2 * u) - a / 2
+        a = (pos.x() - x) / u
+        b = (y - pos.y()) * math.sqrt(3) / (2 * u) - a / 2
         return min(
             (
                 (q, r)
@@ -203,8 +273,9 @@ class Board(QWidget):
         )
 
     def valid(self, pt):
+        reach = 6 if self.i == 39 else 5
         return any(
-            abs(x - pt[0]) <= 5 and abs(y - pt[1]) <= 5
+            abs(x - pt[0]) <= reach and abs(y - pt[1]) <= reach
             for x, y, _ in BOARDS[self.i]["map"]
         )
 
@@ -214,41 +285,128 @@ class Board(QWidget):
         )
         self.update()
 
+    def hit(self, pt):
+        return next(
+            (j for j in reversed(range(len(self.plan))) if pt in cells(self.plan[j])),
+            None,
+        )
+
+    def preview_move(self):
+        if not self.cursor_hex or not self.editable:
+            return None
+        if self.moving_index is not None:
+            k, q, r = self.plan[self.moving_index]
+            a, b = self.grab_hex
+            move = k, q + self.cursor_hex[0] - a, r + self.cursor_hex[1] - b
+            return move if self.valid(move[1:]) else None
+        if (
+            self.hover_index is not None
+            and self.grab_start is None
+            and not self.tray_piece
+        ):
+            return None
+        if len(self.plan) >= 60:
+            return None
+        return (self.tray_piece or self.piece, *self.cursor_hex)
+
+    def preview_at(self, pos):
+        pt = self.snap(pos)
+        if not self.rect().contains(pos.toPoint()) or not self.valid(pt):
+            pt = None
+        self.cursor_hex = pt
+        self.hover_index = (
+            self.hit(pt)
+            if pt and self.moving_index is None and not self.tray_piece
+            else None
+        )
+        if self.moving_index is not None or self.tray_piece:
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+        elif self.hover_index is not None:
+            self.setCursor(Qt.CursorShape.OpenHandCursor)
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+        self.trial.emit(self.preview_move())
+        self.update()
+
+    def cancel_drag(self):
+        active = (
+            self.grab_start is not None
+            or self.tray_piece is not None
+            or self.drag is not None
+        )
+        self.drag = self.grab_start = self.grab_hex = self.tray_piece = None
+        self.hover_index = self.moving_index = self.cursor_hex = None
+        if self.editable:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            if active:
+                self.trial.emit(None)
+            self.update()
+        return active
+
+    def drop_at(self, pos):
+        self.preview_at(pos)
+        move = self.preview_move()
+        j = self.moving_index
+        self.cancel_drag()
+        if move:
+            result = list(self.plan)
+            if j is None:
+                result.append(move)
+            else:
+                result[j] = move
+            if result != self.plan:
+                self.changed.emit(result)
+
+    def move_if_dragged(self, pos):
+        if (
+            self.grab_start is not None
+            and self.moving_index is None
+            and (pos - self.grab_start).manhattanLength()
+            >= QApplication.startDragDistance()
+        ):
+            self.moving_index = self.hit(self.grab_hex)
+
     def mouseMoveEvent(self, e):
         if self.drag is not None:
             self.offset = e.position() - self.drag
+            self.update()
         elif self.editable:
-            pt = self.point(e)
-            if pt == self.cursor_hex:
-                return
-            self.cursor_hex = pt if self.valid(pt) else None
-            self.trial.emit((self.piece, *pt) if self.cursor_hex else None)
-        self.update()
+            self.move_if_dragged(e.position())
+            self.preview_at(e.position())
 
     def leaveEvent(self, e):
-        self.cursor_hex = None
+        self.hover_index = self.cursor_hex = None
         self.trial.emit(None)
         self.update()
 
     def mouseReleaseEvent(self, e):
-        self.drag = None
+        if e.button() == Qt.MouseButton.MiddleButton:
+            self.drag = None
+        elif (
+            self.editable
+            and e.button() == Qt.MouseButton.LeftButton
+            and self.grab_start is not None
+        ):
+            self.move_if_dragged(e.position())
+            self.drop_at(e.position())
 
     def mousePressEvent(self, e):
         pt = self.point(e)
         if e.button() == Qt.MouseButton.MiddleButton:
+            self.cancel_drag()
             self.drag = e.position() - self.offset
         elif (
-            self.editable
-            and e.button() == Qt.MouseButton.LeftButton
-            and len(self.plan) < 60
-            and self.valid(pt)
+            self.editable and e.button() == Qt.MouseButton.LeftButton and self.valid(pt)
         ):
-            self.changed.emit([*self.plan, (self.piece, *pt)])
+            self.grab_start = e.position()
+            self.grab_hex = pt
+            self.preview_at(e.position())
         elif self.editable and e.button() == Qt.MouseButton.RightButton:
-            for j in reversed(range(len(self.plan))):
-                if pt in cells(self.plan[j]) or pt == tuple(self.plan[j][1:]):
-                    self.changed.emit(self.plan[:j] + self.plan[j + 1 :])
-                    return
+            if self.cancel_drag():
+                return
+            j = self.hit(pt)
+            if j is not None:
+                self.changed.emit(self.plan[:j] + self.plan[j + 1 :])
 
     def paintEvent(self, event):
         p = QPainter(self)
@@ -275,25 +433,19 @@ class Board(QWidget):
             return project(*pt, u, origin)
 
         if self.editable:
-            p.setPen(QPen(color("#365768" if self.dark else "#95adbe", 65), 0.8))
-            p.setBrush(Qt.BrushStyle.NoBrush)
-            step = 2 * u / math.sqrt(3)
-            for q in range(
-                math.floor(-origin[0] / u) - 1,
-                math.ceil((self.width() - origin[0]) / u) + 1,
-            ):
-                for j in range(-1, math.ceil(self.height() / step) + 1):
-                    hexagon(
-                        p,
-                        origin[0] + q * u,
-                        (origin[1] - q * step / 2) % step + j * step,
-                        0.619 * u,
-                        Qt.BrushStyle.NoBrush,
-                        color("#355567" if self.dark else "#adc3d5", 64),
-                        0.9,
-                    )
+            paint_grid(p, self.size(), u, origin, self.dark)
         for a, b, c in BOARDS[self.i]["map"]:
             x, y = pos((a, b))
+            if self.editable and (a, b) in self.hidden_tiles:
+                hexagon(
+                    p,
+                    x,
+                    y,
+                    u * 0.61,
+                    QColor("#0b1018" if self.dark else "#d4dfe7"),
+                    color("#677789", 125),
+                )
+                continue
             if c:
                 ink = INK[c]
                 if self.editable:
@@ -336,31 +488,29 @@ class Board(QWidget):
                     QColor("#213540" if self.dark else "#e5eaf2"),
                     QColor("#434b57" if self.dark else "#d1d9e6"),
                 )
+        if self.editable:
+            paint_editor(
+                p,
+                BOARDS[self.i],
+                self.plan,
+                u,
+                origin,
+                self.dark,
+                self.hint,
+                self.preview_move(),
+                self.moving_index,
+                self.hover_index,
+                hidden=self.hidden_tiles,
+            )
+            p.end()
+            return
+
         used = set()
         for n, m in enumerate(self.plan, 1):
-            points = cells(m)
             ink = QColor(INK[m[0][0]])
-            if self.editable:
-                # 同一颗粒子内部相邻格有连桥，方便看清取放边界。
-                for q, r in points:
-                    for dq, dr in ((1, 0), (1, -1), (0, 1)):
-                        neighbor = q + dq, r + dr
-                        if neighbor in points:
-                            a, b = QPointF(*pos((q, r))), QPointF(*pos(neighbor))
-                            p.setPen(QPen(ink.lighter(135), u * 0.52))
-                            p.drawLine(a, b)
-                            p.setPen(QPen(ink.darker(166), u * 0.43))
-                            p.drawLine(a, b)
-            for pt in points:
+            for pt in cells(m):
                 x, y = pos(pt)
-                if self.editable:
-                    grad = QRadialGradient(x, y, 0.65 * u)
-                    grad.setColorAt(0, ink.lighter(125))
-                    grad.setColorAt(0.74, ink.darker(190))
-                    grad.setColorAt(1, ink)
-                    hexagon(p, x, y, u * 0.612, grad, ink.lighter(135), 1.3)
-                else:
-                    hexagon(p, x, y, u * 0.535, ink, ink.darker(117))
+                hexagon(p, x, y, u * 0.535, ink, ink.darker(117))
                 if pt in used:
                     hexagon(
                         p,
@@ -372,39 +522,11 @@ class Board(QWidget):
                         2,
                     )
                 used.add(pt)
-            if self.editable:
-                for pt in points:
-                    x, y = pos(pt)
-                    p.setPen(NONE)
-                    p.setBrush(color("#ffffff", 218))
-                    p.drawEllipse(QPointF(x, y), u * 0.058, u * 0.058)
-            if not self.editable and u > 14:
+            if u > 14:
                 x, y = pos(m[1:])
                 p.setFont(font(max(9, min(19, round(u * 0.37))), True))
                 p.setPen(QColor("#122437" if m[0][0] == "y" else "#ffffff"))
                 p.drawText(QRectF(x - u, y - u, u * 2, 2 * u), MID, str(n))
-        if self.editable and u >= 12:
-            mapping = {(a, b): c for a, b, c in BOARDS[self.i]["map"]}
-            occupied = {(a, b, m[0][0]) for m in self.plan for a, b in cells(m)}
-            for zone, bonus in BOARDS[self.i]["zones"]:
-                c = mapping[tuple(zone[0])]
-                count = sum((a, b, mapping[a, b]) in occupied for a, b in zone)
-                pts = [pos(pair) for pair in zone]
-                x = sum(a for a, b in pts) / len(pts)
-                y = sum(b for a, b in pts) / len(pts)
-                x, y = min(pts, key=lambda a: (a[0] - x) ** 2 + (a[1] - y) ** 2)
-                w = min(68, max(36, u * 2.12))
-                h = max(13, min(23, 0.77 * u))
-                p.setPen(QPen(QColor(INK[c]).lighter(115), 1))
-                p.setBrush(
-                    color(INK[c], 238) if count == len(zone) else color("#07111f", 229)
-                )
-                p.drawRect(QRectF(x - w / 2, y - h / 2, w, h))
-                p.setFont(font(int(h * 0.71), True))
-                p.setPen(color("#f0faff"))
-                p.drawText(
-                    QRectF(x - w / 2, y - h / 2, w, h), MID, f"{count}/{len(zone)}"
-                )
         for m in [
             self.hint,
             (self.piece, *self.cursor_hex) if self.cursor_hex else None,

@@ -3,19 +3,24 @@
 import ctypes
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 from PIL import ImageChops, ImageStat
-from PySide6.QtCore import QPoint, QRect, QSize, Qt
+from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from . import APP_NAME
 from .board import tile_icon
+from .budget import estimate_exploration
 from .encounter import advice, battle_lines, forecast, recommend
 from .model import COLORS, NAMES, SHAPES, TASKS, describe, index, title
-from .recall import POOLS, drops, gives
+from .recall import POOLS, drops, gives, sources
 from .recommend import recommend as recommend_mastery
 from .stock import pick_stacks
+
+_ESTIMATES = ThreadPoolExecutor(max_workers=1, thread_name_prefix="estimate")
 
 # 第三章中覆盖该颜色全部三档粒子的单色回想。
 FARMS = {
@@ -102,9 +107,12 @@ class Companion(QWidget):
         self.which = ""
         self.chapter = 0
         self.near = 0
+        self.note_digits = ""
+        self.manual_notes = 0
         self.color = "r"
         self.page = 0
         self.view = "概览"
+        self.drop_origin = None
         self.place_handler = None
         self.notice = ""
         self.help_open = False
@@ -122,6 +130,10 @@ class Companion(QWidget):
         self.next_key = None
         self.suggestion = None
         self.fog = None
+        self.budget = self.estimate_job = None
+        self.estimate_failed = False
+        self.estimate_timer = QTimer(self)
+        self.estimate_timer.timeout.connect(self.finish_estimate)
         self.hint_visible = False
         self.last = None
         self.setStyleSheet("""
@@ -299,6 +311,20 @@ class Companion(QWidget):
             self.recall = ""
         if not frame.loadout and frame.scene == "配卡":
             self.detail = ""
+        # 手填总数只对这次配卡有效，换卡时保留，切歌或离开配卡页时清除。
+        previous = self.frame.loadout if self.frame else None
+        if (
+            frame.scene != "配卡"
+            or not frame.loadout
+            or frame.loadout.notes
+            or not previous
+            or (previous.mode, previous.song)
+            != (frame.loadout.mode, frame.loadout.song)
+        ):
+            self.manual_notes = 0
+            self.note_digits = ""
+            if self.detail == "音符":
+                self.detail = ""
         self.frame = frame
         # 未收录曲目的文字可能完全一样。新图变化时再更新，避免背景动画打断点击。
         if frame.detail and self.active in ("跟随", "战前"):
@@ -469,12 +495,12 @@ class Companion(QWidget):
         elif tab == "库存":
             items = [
                 (
-                    "查一颗豆子",
-                    "点「查看全部库存」，选颜色，再对照形状。最高效能是这个形状当前最好的一颗。",
+                    "查掉落回想",
+                    "在「查看全部库存」里选颜色，或打开「缺什么」。点形状看所有掉落回想，点「下一页」继续看。",
                 ),
                 (
-                    "看缺口",
-                    "「缺什么」按所有未完成精通的参考摆法统计。下方列出能刷到这些豆子的第三章回想。",
+                    "看缺口和效能",
+                    "默认只算精通制卡。点「加上探索用量」估算开格花费，精通后补图另算。第三章推荐的回想只掉该颜色。",
                 ),
                 (
                     "腾出空间",
@@ -501,7 +527,7 @@ class Companion(QWidget):
                 ),
                 (
                     "BREAK 上限",
-                    "漏键次数不超过这个数，预计能赢下遭遇。普通演奏另有血条。读不到音符总数时，这里显示漏键比例。",
+                    "要同时达到基础分和漏键要求。只显示比例时，点「填写音符数」换算成个数。演奏血条另算。",
                 ),
                 (
                     "调整预期",
@@ -748,14 +774,19 @@ class Companion(QWidget):
             ).setFixedWidth(53)
             self.label(box, drops(chosen), "fine")
             if self.stock:
-                short = self.stock.summary(set(TASKS) - self.done)[2]
+                short = self.demand()[2]
                 useful = [
                     f"{NAMES[k[0]]}{k[1]}（缺 {n}）"
                     for k, n in short.items()
                     if gives(chosen, k)
                 ]
                 if useful:
-                    self.label(box, "可补  " + "、".join(useful[:4]), "title")
+                    self.label(
+                        box,
+                        ("含探索估算，可补  " if self.budget else "可补  ")
+                        + "、".join(useful[:4]),
+                        "title",
+                    )
                 elif short:
                     k = next(iter(short))
                     self.label(
@@ -771,6 +802,29 @@ class Companion(QWidget):
         self.detail = kind
         self.render()
 
+    def number_pad(self, box, action):
+        for group in ("123", "456", "789", ("清空", "0", "退格")):
+            row = self.row(box)
+            for d in group:
+                self.button(row, d, lambda d=d: action(d))
+
+    def edit_notes(self):
+        self.note_digits = ""
+        self.show_detail("音符")
+
+    def note_digit(self, d):
+        if d == "清空":
+            self.note_digits = ""
+        elif d == "退格":
+            self.note_digits = self.note_digits[:-1]
+        else:
+            self.note_digits = (self.note_digits + d).lstrip("0")[:5]
+        self.render()
+
+    def apply_notes(self, total):
+        self.manual_notes = total
+        self.show_detail()
+
     def battle(self, box):
         f = self.frame
         if not f.loadout:
@@ -783,9 +837,24 @@ class Companion(QWidget):
                 self.label(box, "战前预测", "headline")
                 self.label(box, "选好歌和回想，点右下角的「装备配置」。")
             return
+        if self.detail == "音符":
+            total = int(self.note_digits or 0)
+            self.label(box, "这张谱面共有多少个音符？", "headline")
+            self.label(box, "填总判定数，换歌后需重新填写。", "fine")
+            self.label(box, f"{total:,} 个" if total else "待输入", "metric")
+            self.number_pad(box, self.note_digit)
+            row = self.row(box)
+            self.button(row, "取消", self.show_detail)
+            if self.manual_notes:
+                self.button(row, "只看比例", lambda: self.apply_notes(0))
+            self.button(
+                row, "计算", lambda: self.apply_notes(total), "primary"
+            ).setEnabled(total >= 2)
+            return
         v = f.loadout
+        if self.manual_notes and not v.notes:
+            v = replace(v, notes=self.manual_notes)
         z = forecast(v, self.near)
-        a = advice(v, self.near, self.tolerance)
         if self.detail == "计算":
             self.button(box, "‹  返回战前建议", self.show_detail)
             self.label(box, "双方总攻防", "headline")
@@ -827,6 +896,7 @@ class Companion(QWidget):
             )
             return
         if self.detail == "换卡":
+            a = advice(v, self.near, self.tolerance)
             self.button(box, "‹  返回战前建议", self.show_detail)
             self.label(box, "推荐配卡", "headline")
             self.label(box, "选预计 BREAK 比例，查看所需攻防。", "fine")
@@ -865,6 +935,14 @@ class Companion(QWidget):
             self.label(box, "  ·  ".join(filter(None, (v.song, self.recall))), "fine")
         self.label(box, score, "headline")
         self.label(box, limit, "good" if z.misses >= 0 else "weak")
+        if not f.loadout.notes:
+            self.button(
+                box,
+                f"手填 {self.manual_notes:,} 个音符  ·  修改"
+                if self.manual_notes
+                else "填写音符数，换算 BREAK 个数",
+                self.edit_notes,
+            )
         self.label(box, f"按 {self.near}% NEAR 估算，未计技能和共鸣。", "fine")
         row = self.row(box)
         self.button(row, "推荐配卡", lambda: self.show_detail("换卡"), "primary")
@@ -876,6 +954,94 @@ class Companion(QWidget):
 
     def set_near(self, n):
         self.near = n
+        self.render()
+
+    def source_button(self, row, key):
+        text = f"{NAMES[key[0]]}{key[1]}"
+        btn = self.button(row, text, lambda: self.open_sources(key))
+        btn.setFixedWidth(62)
+        btn.setIcon(tile_icon(key))
+        btn.setIconSize(QSize(27, 22))
+        btn.setToolTip(f"查看{text}号豆的掉落回想")
+        btn.setAccessibleName(btn.toolTip())
+
+    def open_sources(self, key):
+        self.drop_origin = key, self.view, self.page
+        self.switch("掉落")
+
+    def back_to_stock(self):
+        _, self.view, self.page = self.drop_origin
+        self.drop_origin = None
+        self.render()
+
+    def drop_list(self, box, counts, need, short):
+        key, origin, _ = self.drop_origin
+        color = NAMES[key[0]]
+        matches = sources(key)
+        row = self.row(box)
+        icon = self.label(row, "")
+        icon.setPixmap(tile_icon(key).pixmap(QSize(52, 42)))
+        icon.setFixedWidth(58)
+        self.label(row, f"{color}色 {key[1]} 号  ·  {len(matches)} 个回想", "headline")
+        self.label(
+            box,
+            f"库存 {counts[key]} 颗    需要 {need[key]} 颗    还缺 {short[key]} 颗",
+            "warning" if short[key] else "fine",
+        )
+        if self.budget:
+            n = self.budget.extra[key]
+            self.label(box, f"制卡 {need[key] - n} 颗，探索预计另用 {n} 颗。", "fine")
+        farm = FARMS[key[0]]
+        self.label(box, f"第三章推荐「{farm}」", "title")
+        self.label(box, f"只掉{color}色豆子  ·  效能上限 {POOLS[farm][1]}", "fine")
+        others = [entry for entry in matches if entry[1] != farm]
+        rows = [
+            ("章节", "其他回想", "效能上限"),
+            *others[self.page * 6 : self.page * 6 + 6],
+        ]
+        for j, (chapter, name, cap) in enumerate(rows):
+            row = self.row(box)
+            style = "" if j else "fine"
+            chapter = f"第{chapter}章" if j else chapter
+            self.label(row, chapter, style).setFixedWidth(43)
+            self.label(row, name, style)
+            limit = self.label(row, str(cap), style)
+            limit.setFixedWidth(53)
+            limit.setAlignment(
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            )
+        self.pager(box, len(others))
+        back = {"概览": "库存概览", "明细": "库存明细", "缺口": "缺料清单"}[origin]
+        self.button(box, "‹ 返回" + back, self.back_to_stock, "primary")
+
+    def demand(self):
+        counts, need, short = self.stock.summary(set(TASKS) - self.done)
+        if self.budget:
+            need += self.budget.extra
+            short = need - counts
+        return counts, need, short
+
+    def toggle_estimate(self):
+        if self.budget:
+            self.budget = None
+        elif self.stock is not None and self.fog is not None and not self.estimate_job:
+            self.estimate_failed = False
+            self.estimate_job = _ESTIMATES.submit(
+                estimate_exploration, self.done, dict(self.fog), self.stock.counts
+            )
+            self.estimate_timer.start(50)
+        self.render()
+
+    def finish_estimate(self):
+        job = self.estimate_job
+        if job is None or not job.done():
+            return
+        self.estimate_timer.stop()
+        self.estimate_job = None
+        if job.exception() is not None:
+            self.estimate_failed = True
+        else:
+            self.budget = job.result()
         self.render()
 
     def inventory(self, box):
@@ -890,10 +1056,42 @@ class Companion(QWidget):
             )
             return
         keys = set(TASKS) - self.done
-        counts, need, short = self.stock.summary(keys)
+        counts, need, short = self.demand()
+        scope = "含探索估算" if self.budget else "只算精通制卡"
+        partial = self.budget and self.budget.pending
+        if partial:
+            scope = f"含探索估算，{len(partial)} 项未估"
+        if self.view == "掉落":
+            self.drop_list(box, counts, need, short)
+            return
+        ordered = sorted(short, key=lambda k: (-short[k], k))
         if self.view == "概览":
+            if (
+                keys
+                and self.fog is not None
+                and any(self.fog.get(index(k), True) for k in keys)
+            ):
+                if self.budget:
+                    extra = self.budget.extra.total()
+                    self.label(
+                        box,
+                        f"精通制卡 {need.total() - extra} 颗，探索约 {extra} 颗。",
+                        "title",
+                    )
+                    if partial:
+                        self.label(
+                            box,
+                            f"还有 {len(partial)} 项的探索用量未能估算。",
+                            "warning",
+                        )
+                    self.button(box, "只算精通制卡", self.toggle_estimate)
+                elif self.estimate_job:
+                    self.label(box, "正在估算探索用量…", "fine")
+                else:
+                    if self.estimate_failed:
+                        self.label(box, "探索用量暂时算不出，当前只算制卡。", "warning")
+                    self.button(box, "加上探索用量（估算）", self.toggle_estimate)
             if short:
-                ordered = sorted(short, key=lambda k: (-short[k], k))
                 first = ordered[0]
                 c = first[0]
                 row = self.row(box)
@@ -908,8 +1106,13 @@ class Companion(QWidget):
                 self.label(box, f"去第三章刷「{FARMS[c]}」", "title")
                 self.label(
                     box,
-                    f"剩下的精通需要 {need[first]} 颗，手上有 {counts[first]} 颗。",
+                    f"{scope}，需 {need[first]} 颗，手上有 {counts[first]} 颗。",
                     "fine",
+                )
+                self.button(
+                    box,
+                    f"查看{NAMES[c]} {first[1]} 号的掉落回想",
+                    lambda: self.open_sources(first),
                 )
                 if len(short) > 1:
                     self.button(
@@ -918,9 +1121,10 @@ class Companion(QWidget):
                         lambda: self.switch("缺口"),
                     )
             else:
-                self.label(
-                    box, "剩余精通材料齐全" if keys else "精通已全部完成", "metric"
-                )
+                status = "精通制卡材料齐全" if keys else "精通已全部完成"
+                if self.budget:
+                    status = "已估算的材料够用" if partial else "预计材料够用"
+                self.label(box, status, "metric")
             self.label(
                 box,
                 f"库存共 {sum(counts.values()):,} 颗，还能装 {9999 - sum(counts.values()):,} 颗。",
@@ -948,18 +1152,15 @@ class Companion(QWidget):
                     lambda c=c: self.filter(c),
                     "on" if self.color == c else "",
                 )
-            self.label(box, "余下所需按尚未完成的精通统计。", "fine")
+            self.label(box, f"点形状查掉落回想。{scope}。", "fine")
             header = self.row(box)
-            self.label(header, "形状", "fine").setFixedWidth(57)
+            self.label(header, "形状", "fine").setFixedWidth(62)
             for t in ("库存", "最高效能", "余下所需"):
                 self.label(header, t, "fine")
             for j in range(1, 9):
                 key = self.color + str(j)
                 row = self.row(box)
-                icon = self.label(row, "")
-                icon.setPixmap(tile_icon(key).pixmap(QSize(29, 23)))
-                icon.setFixedWidth(33)
-                self.label(row, str(j)).setFixedWidth(20)
+                self.source_button(row, key)
                 self.label(row, str(counts[key]))
                 self.label(
                     row,
@@ -972,14 +1173,17 @@ class Companion(QWidget):
                 )
                 self.label(row, str(need[key]), "warning" if short[key] else "fine")
         elif self.view == "缺口":
-            self.label(box, "按余下全部精通的参考摆法备料", "fine")
+            self.label(box, f"点形状查掉落回想。{scope}。", "fine")
             if not short:
-                self.label(box, "库存足够", "metric")
-            shown = list(short)[self.page * 6 : self.page * 6 + 6]
+                self.label(box, "已估算的材料够用" if partial else "库存足够", "metric")
+            self.page = min(self.page, max(0, (len(short) - 1) // 6))
+            shown = ordered[self.page * 6 : self.page * 6 + 6]
             for k in shown:
+                row = self.row(box)
+                self.source_button(row, k)
                 self.label(
-                    box,
-                    f"{NAMES[k[0]]}{k[1]}   有 {counts[k]}   需 {need[k]}   缺 {short[k]}",
+                    row,
+                    f"有 {counts[k]}    需 {need[k]}    缺 {short[k]}",
                     "warning",
                 )
             if shown:
@@ -993,13 +1197,16 @@ class Companion(QWidget):
         self.label(box, "本机存档  ·  游戏存盘后更新", "fine")
 
     def cleanup(self, box, keys):
+        if self.budget and not self.review and self.digits is None:
+            self.label(
+                box,
+                "清理只预留精通制卡用量和每种 10 颗，探索估算不参与删除。",
+                "warning",
+            )
         if self.digits is not None:
             self.label(box, "输入要删除的颗数", "fine")
             self.label(box, (self.digits or "0") + " 颗", "metric")
-            for group in ("123", "456", "789", ("清空", "0", "退格")):
-                row = self.row(box)
-                for d in group:
-                    self.button(row, d, lambda d=d: self.type_digit(d))
+            self.number_pad(box, self.type_digit)
             row = self.row(box)
             self.button(row, "取消", lambda: self.switch("整理"))
             self.button(
@@ -1144,11 +1351,18 @@ class Companion(QWidget):
         self.render()
 
     def sync(self, stock, done, fog=None):
+        # 估算只对应点下按钮时的存档，不能让旧结果覆盖刚读到的进度。
+        self.estimate_timer.stop()
+        if self.estimate_job:
+            self.estimate_job.cancel()
+        self.budget = self.estimate_job = None
+        self.estimate_failed = False
         self.review = self.digits = None
         self.stock = stock
         self.done = frozenset(done)
         self.fog = fog
         self.suggestion = recommend_mastery(done, fog, stock.counts if stock else None)
         self.next_key = self.suggestion.key
-        self.page = 0
+        if self.view not in ("缺口", "掉落"):
+            self.page = 0
         self.last = None

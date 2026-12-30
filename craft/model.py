@@ -202,21 +202,46 @@ def validate(i, plan):
     return [tuple(x) for x in plan]
 
 
-def share(i, plan):
-    return json.dumps(
-        {"format": "ifac-1", "board": i, "pieces": validate(i, plan)},
-        separators=(",", ":"),
-    )
+def share(i, plan, *, task=None):
+    data = {"format": "ifac-1", "board": i, "pieces": validate(i, plan)}
+    if task is not None:
+        if task not in TASKS or index(task) != i:
+            raise ValueError("精通项与配方不符")
+        data["task"] = task
+    return json.dumps(data, separators=(",", ":"))
 
 
-def load_plan(text):
+def load_draft(text):
+    """旧文件没有精通项。能匹配参考摆法时沿用原项，否则沿用旧版的第 1 项。"""
     if len(text) > 16000:
         raise ValueError("方案过大")
-    d = json.loads(text)
+    try:
+        d = json.loads(text)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("无法读取方案，请检查 JSON 文件") from exc
     if not isinstance(d, dict) or d.get("format") != "ifac-1":
         raise ValueError("方案版本不支持")
     i = d.get("board")
-    return i, validate(i, d.get("pieces"))
+    plan = validate(i, d.get("pieces"))
+    if "task" in d:
+        key = d["task"]
+        if not isinstance(key, str) or key not in TASKS or index(key) != i:
+            raise ValueError("精通项与配方不符")
+    else:
+        key = next(
+            (
+                k
+                for k in TASKS
+                if index(k) == i and list(map(tuple, TASKS[k]["plan"])) == plan
+            ),
+            f"{i}.1",
+        )
+    return key, plan
+
+
+def load_plan(text):
+    task, plan = load_draft(text)
+    return index(task), plan
 
 
 def _recipe_blocks(file):

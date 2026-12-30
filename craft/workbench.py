@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QStackedWidget,
     QStyle,
@@ -36,7 +37,6 @@ from PySide6.QtWidgets import (
     QStyleOptionViewItem,
     QTableWidget,
     QTableWidgetItem,
-    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -49,7 +49,7 @@ from .automatic import (
     matches,
 )
 from .binview import inventory_page
-from .board import INK, Board, Guide, symbol, tile_icon
+from .board import INK, Board, Guide, TileButton, symbol, tile_icon
 from .cleaner import Cleaner
 from .desktop import targets, viewport
 from .encounter import analyze, battle_lines
@@ -62,16 +62,19 @@ from .model import (
     SHAPES,
     TAGS,
     TASKS,
+    cells,
     describe,
     evaluate,
     index,
+    infusion_level,
     levels,
-    load_plan,
+    load_draft,
     needs,
     needs_infusion,
     passes,
     read_fog,
     read_progress,
+    required_infusion,
     route,
     share,
     shortage,
@@ -82,6 +85,9 @@ from .model import (
 from .panels import Metrics, Portrait
 from .planning import battle, cleanup, materials
 from .recommend import recommend as recommend_mastery
+from .share_dialog import ShareDialog
+from .solve_dialog import SolveDialog
+from .solver import efficiency, estimated_values, orphan_count
 from .stock import pick_stacks, read_stock
 from .tracking import Frame, Tracker, locate, watch
 
@@ -561,6 +567,7 @@ class Studio(QMainWindow):
         self.palette()
 
     def tab(self, i):
+        self.board.cancel_drag()
         if self.focused and i != 1:
             self.focus()
         self.stack.setCurrentIndex(i)
@@ -819,6 +826,9 @@ class Studio(QMainWindow):
         r.addStretch()
         button(r, "打开", self.load)
         button(r, "保存", self.save)
+        button(r, "分享", self.share_draft).setToolTip(
+            "复制自己的分享码，或粘贴预览别人的摆法"
+        )
         self.night = button(r, "浅色棋盘", self.room_theme)
         button(r, "重置面板", lambda: self.change([]))
         self.focusbtn = button(r, "沉浸  F11", self.focus)
@@ -831,7 +841,13 @@ class Studio(QMainWindow):
         self.left.setMaximumWidth(286)
         v = layout(self.left, gap=4)
         self.metrics = widget(v, Metrics(), 1)
-        self.full = widget(v, QCheckBox("模拟满技能"))
+        self.metrics.setToolTip(
+            "惩罚栏中间是占用量 / 耐性，右侧是抵消后剩余的惩罚。超界按颗计，重叠按格计。"
+        )
+        r = row(v, 5)
+        self.full = widget(r, QCheckBox("模拟满技能"))
+        r.addStretch()
+        button(r, "读取进度", self.read).setToolTip("只读导入精通、探索和豆子库存")
         self.full.setToolTip(
             "勾选后按技能全解锁计算。取消勾选后按已读取的精通进度计算。"
         )
@@ -844,12 +860,11 @@ class Studio(QMainWindow):
         self.right.setMinimumWidth(208)
         self.right.setMaximumWidth(265)
         v = layout(self.right, gap=5)
-        label(
-            v,
-            "工坊试拼不消耗豆子。点「提示一颗」看下一个落点，点「参考摆法」替换当前摆法。",
-            "muted",
-            True,
-        )
+        self.solve_button = button(v, "智能求解", self.solve_draft, "start")
+        self.solve_button.setToolTip("按库存和技能寻找零惩罚摆法，可保留已放的豆子")
+        self.solve_hints = {}
+        self.excluded_shapes = set()
+
         self.portrait = widget(v, Portrait(), 1)
         self.portrait.setToolTip("跟随游戏打开对应棋盘，即可在本次会话中显示卡面")
         r = row(v, 4)
@@ -858,9 +873,20 @@ class Studio(QMainWindow):
         self.extra = button(
             v, "载入进阶方案", lambda: self.change(DATA["extras"][str(self.i)])
         )
-        button(v, "带入游戏辅助", self.use_draft, "start")
-        label(v, "带入后可在游戏里按草稿摆放。制成前还能修改。", "muted", True)
-        self.trialinfo = label(col, "", "muted")
+        button(v, "带入游戏辅助", self.use_draft).setToolTip(
+            "将草稿带到辅助页。试拼不会消耗游戏里的豆子。"
+        )
+        r = row(col, 6)
+        self.trialinfo = label(r, "", "muted")
+        r.setStretch(0, 1)
+        self.trialinfo.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred
+        )
+        self.quality = button(r, "低效能试算", self.switch_quality)
+        self.quality.setToolTip(
+            "按库存中每种形状的最低或最高效能试算。不会更改单张制卡设置。"
+        )
+        self.quality.setCheckable(True)
         self.trialinfo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.trialinfo.setMinimumWidth(1)
         r = row(col, 5)
@@ -878,12 +904,13 @@ class Studio(QMainWindow):
         )
         button(r, "交换", self.swap).setToolTip("把当前摆法和上次记住的摆法对调。")
         self.stockbtn = button(r, "核对库存", lambda: self.inventory(False))
+        self.stockbtn.setToolTip("手动填写各形状库存，或点左侧「读取进度」自动导入")
         r = row(col, 4)
         r.addStretch()
         button(r, "❮", lambda: self.step_color(-1), "arrow").setToolTip("上一种颜色")
         self.tiles = []
         for n in range(1, 9):
-            b = widget(r, QToolButton())
+            b = widget(r, TileButton(self.board, n))
             b.setFixedSize(80, 62)
             b.setIconSize(QSize(55, 37))
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
@@ -973,7 +1000,7 @@ class Studio(QMainWindow):
             )
         for n, b in enumerate(self.tiles, 1):
             k = c + str(n)
-            b.setToolTip(f"{NAMES[c]}色 {n} 号    快捷键 {n}")
+            b.setToolTip(f"{NAMES[c]}色 {n} 号    拖到棋盘，或单击后放置")
             b.setText(f"{n}  ×{self.stock[k]}" if k in self.stock else f"{n} 号")
             b.setIcon(tile_icon(k))
             b.setChecked(k == self.board.piece)
@@ -982,6 +1009,7 @@ class Studio(QMainWindow):
             )
 
     def select(self, k):
+        self.board.cancel_drag()
         self.key = k
         self.i = index(k)
         for c in [self.edselect, self.hudselect]:
@@ -1026,17 +1054,47 @@ class Studio(QMainWindow):
     def redo(self):
         self.transfer(True)
 
+    def switch_quality(self):
+        self.quality.setText("高效能试算" if self.quality.isChecked() else "低效能试算")
+        self.render()
+
+    def solve_draft(self):
+        self.board.cancel_drag()
+        dialog = SolveDialog(self)
+        accepted = dialog.exec()
+        dialog.deleteLater()
+        if not accepted or not dialog.selected:
+            return
+        if dialog.hint_only:
+            self.solve_hints[self.key] = dialog.selected
+            self.hint()
+        else:
+            self.solve_hints.pop(self.key, None)
+            self.change(list(dialog.selected))
+
     def hint(self):
-        left = Counter(map(tuple, TASKS[self.key]["plan"])) - Counter(self.plan)
+        selected = self.solve_hints.get(self.key)
+        if selected and Counter(self.plan) - Counter(selected):
+            self.solve_hints.pop(self.key, None)
+            return self.trialinfo.setText(
+                "摆法已改变，请重新求解，或再点一次看参考摆法。"
+            )
+        left = Counter(selected or map(tuple, TASKS[self.key]["plan"])) - Counter(
+            self.plan
+        )
         if not left:
-            return self.log("参考方案已放完。")
+            return self.trialinfo.setText("方案已放完。")
         m = next(iter(left))
         self.choose(m[0])
         self.board.hint = m
         self.board.update()
-        self.log("白点是落点，参考提示不会重算你自己的摆法。")
+        source = "求解方案" if selected else "参考方案"
+        self.trialinfo.setText(
+            f"{source}    {NAMES[m[0][0]]} {m[0][1:]} 号   ·   把中心对准白点"
+        )
 
     def answer(self):
+        self.solve_hints.pop(self.key, None)
         self.change(TASKS[self.key]["plan"])
 
     def bookmark(self):
@@ -1058,7 +1116,9 @@ class Studio(QMainWindow):
         )[0]
         if path:
             try:
-                Path(path).write_text(share(self.i, self.plan), encoding="utf8")
+                Path(path).write_text(
+                    share(self.i, self.plan, task=self.key), encoding="utf8"
+                )
             except OSError as ex:
                 self.log(str(ex))
 
@@ -1067,53 +1127,81 @@ class Studio(QMainWindow):
         if path:
             try:
                 with open(path, encoding="utf-8-sig") as f:
-                    i, plan = load_plan(f.read(16001))
-                self.select(
-                    next(
-                        (
-                            k
-                            for k in self.default
-                            if index(k) == i
-                            and list(map(tuple, TASKS[k]["plan"])) == plan
-                        ),
-                        f"{i}.1",
-                    )
-                )
-                self.change(plan)
-            except (OSError, ValueError, TypeError, RecursionError) as ex:
-                self.log(str(ex))
+                    self.import_draft(*load_draft(f.read(16001)))
+            except (OSError, ValueError) as ex:
+                QMessageBox.warning(self, "无法打开方案", str(ex))
+
+    def import_draft(self, key, plan):
+        self.select(key)
+        self.solve_hints.pop(key, None)
+        self.change(plan)
+
+    def share_draft(self):
+        self.board.cancel_drag()
+        dialog = ShareDialog(self)
+        dialog.setStyleSheet(style(self.room_dark, min(self.scale, 16)))
+        if dialog.exec() and dialog.selected:
+            self.import_draft(*dialog.selected)
+        dialog.deleteLater()
 
     def trial(self, m):
-        text = (
-            "先在下方选豆子   ·   左键放置   ·   右键移除   ·   滚轮缩放   ·   中键平移"
-        )
+        text = "拖入豆子或拖动换位   ·   右键移除   ·   中键平移   ·   滚轮缩放"
         if m:
-            stats, need, _ = evaluate(self.i, [*self.plan, m])
-            text = (
-                "试放   "
-                + "    ".join(
-                    f"{t} {stats[k] - self.current[k]:+}"
-                    for k, t in [("atk", "攻击"), ("def", "防御"), ("slots", "特性槽")]
-                )
-                + f"    惩罚 {sum(shortage(need, self.cap))}"
+            j = self.board.moving_index
+            kept = [move for n, move in enumerate(self.plan) if n != j]
+            proposed = [*kept, m]
+            stats, need, _ = evaluate(self.i, proposed)
+            bad = shortage(need, self.cap)
+            total = sum(bad)
+            errors = []
+            pts = cells(m)
+            occupied = {p for move in kept for p in cells(move)}
+            outside = pts - {(x, y) for x, y, _ in BOARDS[self.i]["map"]}
+            if pts & self.board.hidden_tiles:
+                errors.append("未探索格")
+            if outside:
+                errors.append(f"超界 {len(outside)} 格")
+            if pts & occupied:
+                errors.append(f"重叠 {len(pts & occupied)} 格")
+            if orphan_count(self.i, proposed, self.board.hidden_tiles):
+                errors.append("虚伪错误")
+                total = "∞"
+            if bad[0]:
+                errors.append(f"过载 {bad[0]}")
+            if bad[3]:
+                errors.append(f"乖离 {bad[3]}")
+            name = NAMES[m[0][0]] + m[0][1:]
+            text = ("移动" if j is not None else "试放") + f" {name}    "
+            text += "   ".join(
+                f"{t} {stats[k] - self.current[k]:+}"
+                for k, t in [("atk", "攻"), ("def", "防"), ("slots", "槽")]
             )
-            for coords, bonus in BOARDS[self.i]["zones"]:
-                if list(m[1:]) in coords:
-                    names = {
-                        "atk": "攻击",
-                        "def": "防御",
-                        "slots": "槽",
-                        "left": "左",
-                        "right": "右",
-                        "forgive_discomfort": "乖离抵消",
-                        "type_change": "变色",
-                        "COST_reduce_iota_limit": "减少上限",
-                    }
-                    text += "     区域   " + "  ".join(
-                        f"{names.get(k, k)} +{v}" for k, v in bonus.items() if v
-                    )
-                    break
+            text += f"    总惩罚 {total}"
+            if errors:
+                text += "    " + "   ".join(errors)
+            else:
+                for coords, bonus in BOARDS[self.i]["zones"]:
+                    if list(m[1:]) in coords:
+                        names = {
+                            "atk": "攻",
+                            "def": "防",
+                            "slots": "槽",
+                            "left": "左",
+                            "right": "右",
+                            "forgive_discomfort": "乖离抵消",
+                            "type_change": "变色",
+                            "COST_reduce_iota_limit": "减少上限",
+                        }
+                        text += "     区域   " + "  ".join(
+                            f"{names.get(k, k)} +{v}" for k, v in bonus.items() if v
+                        )
+                        break
+        elif self.board.hover_index is not None:
+            text = "按住拖动换位   ·   单击叠放   ·   右键移除最上层"
+        elif self.plan:
+            text += "    |    橙纹 超界   ·   粉叉 重叠"
         self.trialinfo.setText(text)
+        self.trialinfo.setToolTip(text)
 
     def render(self, *args):
         if not hasattr(self, "count"):
@@ -1163,6 +1251,11 @@ class Studio(QMainWindow):
         )
         self.update_suggestion()
         self.counts()
+        self.board.hidden_tiles = (
+            frozenset((self.fog or {}).get(self.i, ()))
+            if not self.full.isChecked()
+            else frozenset()
+        )
         self.board.load(self.i, self.plan)
         self.hudboard.load(self.i, self.active_plan())
         self.extra.setVisible(str(self.i) in DATA["extras"])
@@ -1170,7 +1263,32 @@ class Studio(QMainWindow):
         self.current = stats
         self.cap = levels(self.i, TASKS if self.full.isChecked() else self.done)
         bad = shortage(req, self.cap)
-        ok = bool(active) and not any(bad) and passes(self.key, stats)
+        role = BOARDS[self.i]["role"]
+        locked = required_infusion(role, self.plan) > infusion_level(
+            role, TASKS if self.full.isChecked() else self.done
+        )
+        fogged = (
+            not self.full.isChecked()
+            and self.fog is not None
+            and (
+                self.i not in self.fog
+                or any(cells(m) & self.fog[self.i] for m in self.plan)
+            )
+        )
+        orphan = orphan_count(self.i, self.plan, self.board.hidden_tiles)
+        ok = (
+            bool(active)
+            and not (any(bad) or orphan or locked or fogged)
+            and passes(self.key, stats)
+        )
+        avg = efficiency(self.guide.panel.stock, self.plan, self.quality.isChecked())
+        self.metrics.detail = (
+            req,
+            orphan,
+            avg,
+            ("灌输技能不足" if locked else "配方或格子未解锁" if fogged else ""),
+        )
+        self.portrait.estimate = estimated_values(stats, avg, 3 if orphan else sum(bad))
         self.metrics.stats = stats, self.cap, bad, self.key, self.done, ok
         self.metrics.update()
         self.portrait.stats = self.key, stats, ok
@@ -1180,7 +1298,14 @@ class Studio(QMainWindow):
         resources = "   ".join(
             f"{NAMES[k[0]]}{k[1]} × {v}" for k, v in sorted(counts.items())
         )
-        self.stockbtn.setToolTip(resources or "显示所需粒子及库存")
+        self.stockbtn.setToolTip(
+            resources or "手动填写各形状库存，或点左侧「读取进度」自动导入"
+        )
+        self.quality.setToolTip(
+            "按同形状库存逐颗分配，仅试算，不会更改单张制卡设置。"
+            if avg is not None
+            else "左侧读取进度后，库存足够时可按高低效能试算攻防。"
+        )
         text = ""
         if self.key in self.bookmarks:
             old, oldneed, _ = evaluate(self.i, self.bookmarks[self.key])
@@ -1565,6 +1690,7 @@ class Studio(QMainWindow):
         button(r, "自动清理豆子", lambda: (dialog.accept(), self.open_cleanup()))
         button(r, "完成", dialog.accept)
         dialog.exec()
+        self.render()
 
     def log(self, text):
         self.logs.appendPlainText(time.strftime("%H:%M:%S   ") + text + "\n")
@@ -2043,6 +2169,8 @@ class Studio(QMainWindow):
             or self.guide.panel.done != self.done
         ):
             self.guide.panel.sync(stock, self.done, self.fog)
+            if self.stack.currentIndex() == 1:
+                self.render()
             self.update_suggestion()
 
     def on_frame(self, item):
@@ -2144,6 +2272,8 @@ class Studio(QMainWindow):
             self.start_hud()
 
     def cancel(self):
+        if self.board.cancel_drag() and not self.busy:
+            return
         if self.focused:
             self.focus()
         if self.busy:

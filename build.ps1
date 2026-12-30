@@ -10,7 +10,7 @@ $stage = Join-Path "dist" ("stage-" + [guid]::NewGuid().ToString("N"))
 $versionFile = Join-Path $stage "version.txt"
 & $python -X utf8 -m tools.windows_version $versionFile
 if ($LASTEXITCODE -ne 0) { throw "Version metadata failed" }
-& $python -X utf8 -m PyInstaller --version-file $versionFile --onedir --windowed --noupx --distpath $stage --workpath "build/portable" --name InFalsus-AutoCraft --add-data "craft/data.json:craft" main.py
+& $python -X utf8 -m PyInstaller --version-file $versionFile --add-binary ".venv/Lib/site-packages/highspy.libs/*.dll:highspy.libs" --onedir --windowed --noupx --distpath $stage --workpath "build/portable" --name InFalsus-AutoCraft --add-data "craft/data.json:craft" main.py
 if ($LASTEXITCODE -ne 0) { throw "Build failed" }
 & $python -X utf8 tools/package_windows.py $stage
 if ($LASTEXITCODE -ne 0) { throw "Packaging failed" }

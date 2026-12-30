@@ -42,6 +42,7 @@ class Metrics(QWidget):
         self.setMinimumSize(232, 328)
         self.setMaximumWidth(280)
         self.stats = None
+        self.detail = None
 
     def paintEvent(self, event):
         if self.stats is None:
@@ -52,6 +53,9 @@ class Metrics(QWidget):
         h = min(self.height(), 600)
         p.translate(6, (self.height() - h) / 2)
         stats, cap, bad, key, done, ok = self.stats
+        req, orphan, avg, issue = self.detail or ((0, 0, 0, 0), 0, None, "")
+        total = sum(bad)
+        multiplier = 0 if orphan else max(0, 1 - total**2 / 9)
         accent = INK[BOARDS[index(key)]["color"]]
         size = max(12, min(16, int(h / 31)))
         pane(p, 1, 10, w - 2, h * 0.30 - 10)
@@ -101,7 +105,10 @@ class Metrics(QWidget):
             h * 0.235,
             w - 31,
             h * 0.05,
-            "挑战预计达标" if ok else "达成条件    总惩罚为 0",
+            "挑战预计达标"
+            if ok
+            else issue
+            or ("有粒子组未接触安全格" if orphan else "达成条件    总惩罚为 0"),
             "#74f6de" if ok else "#9cb7c4",
             size,
         )
@@ -111,27 +118,50 @@ class Metrics(QWidget):
             ("基础攻击力", f"{stats['atk']:,}"),
             ("基础防御力", f"{stats['def']:,}"),
             ("粒子", ""),
-            ("已使用粒子数", f"{stats['count']} / {cap[0]}"),
+            (
+                "已使用粒子数",
+                f"{stats['count']} / {cap[0] - stats['COST_reduce_iota_limit']}",
+            ),
             ("特性槽", stats["slots"]),
-            ("惩罚", ""),
+            (
+                "平均粒子效能",
+                f"{int(avg + 0.5)}   ×{avg / 100 + 1e-8:.2f}"
+                if avg is not None
+                else "—",
+            ),
+            ("惩罚                用量 / 耐性", ""),
             ("粒子过载", bad[0]),
             ("粒子超界", bad[1]),
             ("粒子重叠", bad[2]),
             ("粒子乖离", bad[3]),
-            ("总惩罚", sum(bad)),
+            ("虚伪错误", "∞" if orphan else 0),
+            ("总惩罚", f"{'∞' if orphan else total}     {multiplier:.0%}"),
         ]
         for j, (tag, v) in enumerate(lines):
-            y = h * (0.329 + 0.0545 * j)
+            y = h * (0.329 + 0.0469 * j)
             head = v == ""
             if not head:
                 p.fillRect(
-                    QRectF(7, y, w - 14, h * 0.05),
+                    QRectF(7, y, w - 14, h * 0.044),
                     color("#497484", 58 if j % 2 else 37),
                 )
-            if j == 11:
+            if j == 13:
                 p.fillRect(
-                    QRectF(7, y, w - 14, h * 0.05),
-                    color("#e65251" if v else "#55d6c6", 50),
+                    QRectF(7, y, w - 14, h * 0.044),
+                    color("#e65251" if total or orphan else "#55d6c6", 50),
+                )
+            if 9 <= j <= 11 and cap[j - 8]:
+                text(
+                    p,
+                    80,
+                    y,
+                    w - 140,
+                    h * 0.044,
+                    f"{req[j - 8]}/{cap[j - 8]}",
+                    "#90bdce",
+                    size - 1,
+                    False,
+                    "right",
                 )
             text(
                 p,
@@ -151,7 +181,9 @@ class Metrics(QWidget):
                 w - 91,
                 h * 0.05,
                 v,
-                "#ff776c" if j >= 7 and v else "#defaff",
+                "#ff776c"
+                if (8 <= j < 13 and v) or (j == 13 and (total or orphan))
+                else "#defaff",
                 size,
                 True,
                 "right",
@@ -164,6 +196,7 @@ class Portrait(QWidget):
         super().__init__()
         self.setMinimumSize(175, 228)
         self.art = self.stats = None
+        self.estimate = None
 
     def paintEvent(self, e):
         if self.stats is None:
@@ -234,8 +267,12 @@ class Portrait(QWidget):
         y += h + 9
         for j, (s, v) in enumerate(
             [
-                ("基础攻击力", st["atk"]),
-                ("基础防御力", st["def"]),
+                ("预计攻击力", f"{self.estimate[0]:,}")
+                if self.estimate
+                else ("基础攻击力", st["atk"]),
+                ("预计防御力", f"{self.estimate[1]:,}")
+                if self.estimate
+                else ("基础防御力", st["def"]),
                 ("卡牌范围", f"← {st['left']}    {st['right']} →"),
             ]
         ):

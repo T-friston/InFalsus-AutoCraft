@@ -52,6 +52,15 @@ def gives(name, key):
     )
 
 
+def sources(key):
+    """按回想表的章节顺序列出可掉落该形状的回想及效能上限。"""
+    return tuple(
+        (chapter, name, cap)
+        for name, (chapter, cap, _) in POOLS.items()
+        if gives(name, key)
+    )
+
+
 def drops(name):
     _, cap, kinds = POOLS[name]
     by_range = {}
