@@ -103,6 +103,17 @@ def symbol(name, ink):
         for x in [9, 15]:
             for y in [6, 12, 18]:
                 p.drawPoint(x, y)
+    if name == "done":
+        p.setPen(
+            QPen(
+                QColor(ink),
+                3,
+                Qt.PenStyle.SolidLine,
+                Qt.PenCapStyle.RoundCap,
+                Qt.PenJoinStyle.RoundJoin,
+            )
+        )
+        p.drawPolyline(QPolygonF([QPointF(4, 12), QPointF(10, 18), QPointF(21, 6)]))
     if name == "check":
         for y in [6, 12, 18]:
             p.drawLine(11, y, 21, y)

@@ -30,7 +30,7 @@ def colored_points(i):
     return frozenset((q, r, c) for q, r, c in BOARDS[i]["map"] if c)
 
 
-def visible_cells(i, center, hidden=()):
+def visible_cells(i, center, hidden=(), *, identified=False):
     visible = []
     masked = 0
     known = set()
@@ -46,7 +46,7 @@ def visible_cells(i, center, hidden=()):
             visible.append(((x, y), hue))
             known.add((q, r, hue))
     # 有迷雾时只核对存档确认已开放的格子，同时要求足够多的色块作为依据。
-    if masked:
+    if masked and not identified:
         if len(visible) < max(16, masked):
             return []
         # 若其他卡也能对上六成已知色格，宁可跳过，避免把相似的局部当成目标。
@@ -59,8 +59,8 @@ def visible_cells(i, center, hidden=()):
     return visible
 
 
-def board_score(im, i, center, hidden=()):
-    colors = visible_cells(i, center, hidden)
+def board_score(im, i, center, hidden=(), *, identified=False):
+    colors = visible_cells(i, center, hidden, identified=identified)
     px = im.load()
     good = 0
     n = len(colors)
@@ -75,10 +75,10 @@ def board_score(im, i, center, hidden=()):
     return good / max(n, 1) if n >= 6 else 0
 
 
-def check_board(im, i, center, hidden=()):
+def check_board(im, i, center, hidden=(), *, identified=False):
     if im.size != (1280, 720):
         raise ValueError("画面尺寸错误")
-    if board_score(im, i, center, hidden) < 0.75:
+    if board_score(im, i, center, hidden, identified=identified) < 0.75:
         raise ValueError("棋盘与方案不符。检查卡名、缩放、位置及探索状态。")
     # 亮度检查可在误入预览、对话框和已有粒子时阻止继续。
     if max(im.crop((260, 14, 309, 42)).convert("L").get_flattened_data()) < 156:

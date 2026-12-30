@@ -12,10 +12,10 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from . import APP_NAME
-from .board import tile_icon
+from .board import symbol, tile_icon
 from .budget import estimate_exploration
 from .encounter import advice, battle_lines, forecast, recommend
-from .model import COLORS, NAMES, SHAPES, TASKS, describe, index, title
+from .model import BOARDS, COLORS, NAMES, SHAPES, TASKS, describe, index, title
 from .recall import POOLS, drops, gives, sources
 from .recommend import recommend as recommend_mastery
 from .stock import pick_stacks
@@ -113,6 +113,7 @@ class Companion(QWidget):
         self.page = 0
         self.view = "概览"
         self.drop_origin = None
+        self.mastery_handler = None
         self.place_handler = None
         self.notice = ""
         self.help_open = False
@@ -287,6 +288,7 @@ class Companion(QWidget):
             or self.frame.scene != frame.scene
             or self.frame.key != frame.key
             or self.frame.plan != frame.plan
+            or self.frame.draft != frame.draft
         ):
             self.hint_visible = False
             self.guide.markers = self.guide.full = False
@@ -351,6 +353,10 @@ class Companion(QWidget):
         stamp = (
             frame.scene,
             frame.key,
+            frame.pose.board if frame.pose else None,
+            frame.auto_key,
+            frame.draft,
+            frame.plan,
             frame.text,
             frame.loadout,
             self.done,
@@ -466,11 +472,11 @@ class Companion(QWidget):
             items = [
                 (
                     "从哪里开始",
-                    "进棋盘先看目标。点「提示一颗」只看一个落点，点「下一步」继续。点「自己拼」收起标记。",
+                    "点卡名下的精通编号切换目标。亮色是当前项，打勾表示已完成。点「恢复推荐」让助手重新选择。",
                 ),
                 (
                     "自己拼",
-                    "选图中同色同形的豆子，中心对准白点。放好一颗就点「下一步」。",
+                    "点「提示一颗」，把同色同形的豆子对准白点。放好后点「下一步」，点「自己拼」收起标记。",
                 ),
                 (
                     "自动拼完",
@@ -610,23 +616,72 @@ class Companion(QWidget):
         self.guide.update()
         self.render()
 
+    def mastery_row(self, box):
+        f = self.frame
+        i = f.pose.board
+        keys = sorted(
+            (k for k in TASKS if index(k) == i), key=lambda k: int(k.split(".")[1])
+        )
+        if len(keys) == 1 and f.key and not f.draft:
+            return
+        if f.draft:
+            self.label(box, "点精通改用参考摆法，工坊草稿会保留。", "fine")
+        row = self.row(box)
+        for key in keys:
+            number = key.split(".")[1]
+            done = key in self.done
+            selected = key == f.key and not f.draft
+            # 画面刷新可能只更新坐标，不重建按钮。点击时使用最新一帧。
+            button = self.button(
+                row,
+                f"精通 {number}",
+                lambda k=key: self.mastery_handler(self.frame, k),
+                "on" if selected else "",
+            )
+            if done:
+                button.setIcon(symbol("done", "#79e2ce"))
+                button.setIconSize(QSize(14, 14))
+            button.setAccessibleName(
+                title(key)
+                + ("，已完成" if done else "")
+                + ("，当前项" if selected else "")
+            )
+
     def crafting(self, box):
         f, g = self.frame, self.guide
         if self.notice:
             self.label(box, self.notice, "title")
             self.button(box, "知道了", self.clear_notice)
             return
-        if not f.plan:
+        can_choose = f.scene == "拼豆" and f.pose and self.mastery_handler is not None
+        if not f.plan and not can_choose:
             if f.scene == "拼豆" and f.text:
                 self.label(box, f.text, "warning")
             if f.scene == "配方" and f.key and f.key != self.next_key:
                 self.label(box, "已锁定  " + title(f.key), "title")
             self.priority(box)
             return
-        k = f.plan[g.step][0]
-        self.label(
-            box, title(f.key) + ("   ·   练习" if f.key in self.done else ""), "fine"
-        )
+        name = BOARDS[index(f.key) if f.key else f.pose.board]["name"]
+        if f.key:
+            name += "  ·  精通 " + f.key.split(".")[1]
+        if f.draft and f.key:
+            name += "   ·   工坊草稿"
+        elif f.key in self.done:
+            name += "   ·   练习"
+        header = self.row(box)
+        self.label(header, name, "title")
+        if can_choose and self.detail != "确认摆放":
+            if f.auto_key:
+                self.button(
+                    header,
+                    "恢复推荐",
+                    lambda: self.mastery_handler(self.frame, ""),
+                    "link",
+                ).setFixedWidth(68)
+            self.mastery_row(box)
+        if not f.key:
+            self.label(box, f.text, "warning")
+            return
         if self.detail == "确认摆放":
             self.label(box, "从空棋盘自动拼完？", "headline")
             self.label(
@@ -641,8 +696,8 @@ class Companion(QWidget):
             self.button(row, "返回", self.show_detail)
             self.button(row, "开始摆放", self.place, "primary")
             return
-        if not self.hint_visible:
-            self.label(box, "挑战目标", "title")
+        if not self.hint_visible or not f.plan:
+            self.label(box, "挑战目标", "fine")
             goal = (
                 describe(f.key)
                 .replace("槽", "特性槽")
@@ -650,6 +705,9 @@ class Companion(QWidget):
                 .replace("攻", "攻击")
             )
             self.label(box, "总惩罚为 0" + ("，" + goal if goal else ""))
+            if not f.plan:
+                self.label(box, f.text.removeprefix(title(f.key) + "，"), "warning")
+                return
             tip = recommend_mastery(
                 self.done,
                 self.fog,
@@ -660,8 +718,8 @@ class Companion(QWidget):
                 self.label(box, tip.reason, "fine")
                 if tip.action:
                     self.label(box, tip.action)
-            elif tip.key:
-                self.label(box, "推荐先做  " + title(tip.key), "headline")
+            elif tip.key and not f.auto_key and not f.draft:
+                self.label(box, "推荐先做  " + title(tip.key), "fine")
                 self.label(box, tip.reason, "fine")
             row = self.row(box)
             self.button(row, "提示一颗", lambda: self.hints(True), "primary")
@@ -670,6 +728,7 @@ class Companion(QWidget):
             ).setEnabled(self.place_handler is not None)
             return
         row = self.row(box)
+        k = f.plan[g.step][0]
         icon = self.label(row, "")
         icon.setFixedWidth(79)
         icon.setPixmap(tile_icon(k).pixmap(QSize(74, 60)))

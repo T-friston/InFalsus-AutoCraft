@@ -9,6 +9,10 @@ from PIL import Image, ImageChops, ImageGrab
 from .model import BOARDS, project, validate
 from .vision import board_score, check_board, page
 
+# 归一化画面上允许点击的闭区间。
+DROP_X = (231, 1069)
+DROP_Y = (43, 547)
+
 
 def targets(i, plan, center):
     plan = validate(i, plan)
@@ -17,7 +21,7 @@ def targets(i, plan, center):
     out = []
     for k, q, r in plan:
         x, y = project(q, r, center=center)
-        if not (230 < x < 1070 and 42 < y < 548):
+        if not (DROP_X[0] <= x <= DROP_X[1] and DROP_Y[0] <= y <= DROP_Y[1]):
             raise ValueError("摆放位置超出可操作区域，请调整方案或手动摆放")
         out.append((k, x, y))
     return out
@@ -182,7 +186,7 @@ class Player:
         if not (
             (y == 682 and 40 <= x <= 1235)
             or (y == 597 and 40 <= x <= 1250)
-            or (230 < x < 1070 and 42 < y < 548)
+            or (DROP_X[0] <= x <= DROP_X[1] and DROP_Y[0] <= y <= DROP_Y[1])
         ):
             raise ValueError("不在可操作范围")
         self._press(x, y, t)

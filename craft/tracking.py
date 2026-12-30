@@ -1,7 +1,7 @@
 """只读游戏引导。每一帧用标题、色区和坐标共同判断，不向游戏发送输入。"""
 
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 
@@ -16,6 +16,7 @@ from .model import (
     BOARDS,
     COLORS,
     TASKS,
+    cells,
     index,
     read_fog,
     read_progress,
@@ -48,6 +49,36 @@ class Frame:
     scene: str = "拼豆"
     loadout: Loadout | None = None
     detail: object = None
+    auto_key: str = ""
+    draft: bool = False
+
+
+def reference_frame(frame, key, done, fog, *, auto_key=""):
+    """在同一张已定位的棋盘上切换参考方案。前置不足时保留卡名与位置供换项。"""
+    i = frame.pose.board
+    if index(key) != i:
+        raise ValueError("精通与当前卡牌不符")
+    plan = tuple(TASKS[key]["plan"])
+    issue = ""
+    if key not in done:
+        if fog is not None:
+            if i not in fog:
+                issue = "暂时读不到探索进度"
+            else:
+                missing = {p for m in plan for p in cells(m)} & fog[i]
+                if missing:
+                    issue = f"还需探索 {len(missing)} 个落子格"
+        if not issue and not skills_ready(key, done):
+            issue = "还缺前置技能"
+    tag = "已完成 · 练习" if key in done else "精通引导"
+    return replace(
+        frame,
+        text=(title(key) + "，" + issue if issue else tag + "   " + title(key)),
+        key=key,
+        plan=() if issue else plan,
+        auto_key=auto_key,
+        draft=False,
+    )
 
 
 def candidates(im):
@@ -99,7 +130,7 @@ def classified(im):
     return ids
 
 
-def fit(ids, i, poses, quick=False, fixed=False, hidden=frozenset()):
+def fit(ids, i, poses, quick=False, fixed=False, hidden=frozenset(), *, cropped=False):
     # 评价可见范围内的多处色块，同时惩罚把空白格误对到其他颜色的情况。
     q, r, c = layout(i, hidden)
     if quick:
@@ -130,7 +161,9 @@ def fit(ids, i, poses, quick=False, fixed=False, hidden=frozenset()):
     )
     # 某些长图会移出画面大半。只有已知的配方中心允许少量但精确的可见色格。
     minimum = max(6, np.count_nonzero(c) * 0.30)
-    if fixed:
+    if cropped:
+        minimum = 6
+    elif fixed:
         minimum = min(minimum, 10)
     score[count < minimum] = 0
     return score
@@ -142,6 +175,35 @@ def grid(xs, ys, us):
         .reshape(3, -1)
         .T
     )
+
+
+def _locate_cropped(ids, i, anchors, hidden):
+    # 超长图在初始位置可能只露出一小角。先确认卡名和两侧颜色，
+    # 再在初始中心及各精通中心附近按最小格距找至少六个可见色格。
+    coarse = np.concatenate(
+        [
+            grid(x + np.arange(-120, 121, 8), y + np.arange(-96, 97, 8), [19.2])
+            for x, y, _ in anchors
+        ]
+    )
+    score = fit(ids, i, coarse, hidden=hidden, cropped=True)
+    if score.max() < 0.65:
+        return None
+    local = np.concatenate(
+        [
+            grid(x + np.arange(-5, 6, 2), y + np.arange(-5, 6, 2), [19.2])
+            for x, y, _ in coarse[score.argsort()[-8:]]
+        ]
+    )
+    scores = fit(ids, i, local, hidden=hidden, cropped=True)
+    j = int(scores.argmax())
+    if scores[j] < 0.87:
+        return None
+    # 近似重复图案不能仅按其中一个局部定位。
+    far = np.max(abs(coarse[:, :2] - local[j, :2]), axis=1) >= 14
+    if np.any(score[far] >= scores[j] - 0.06):
+        return None
+    return Pose(i, *map(float, local[j]))
 
 
 def locate(im, previous=None, fog=None):
@@ -179,6 +241,15 @@ def locate(im, previous=None, fog=None):
         j = int(scores.argmax())
         if scores[j] > 0.67:
             return Pose(i, *map(float, choices[j]))
+        # 目标中心在画面下方很远时，普通全图搜索要求的三成色格可能完全不可见。
+        if any(y > 720 for _, y, _ in anchors):
+            from .identity import label_distance
+
+            d = label_distance(im, i)
+            if d is not None and d <= 18:
+                cropped = _locate_cropped(ids, i, anchors, hidden)
+                if cropped:
+                    return cropped
         poses = [choices, grid([center[0]], [center[1]], np.arange(19.2, 82, 0.65))]
         if prior:
             poses.append(
@@ -335,23 +406,8 @@ class Tracker:
                 + BOARDS[index(k)]["name"]
                 + "」",
                 bounds,
+                pose,
             )
-        plan = tuple(TASKS[k]["plan"]) if self.follow else self.plan
-        if not plan:
-            return Frame(
-                "锁定的工坊草稿为空。请先在工坊放置粒子，或切回精通参考摆法。", bounds
-            )
-        tag = "已完成 · 练习" if k in self.done else "精通引导"
-        if self.follow and k not in self.done and self.fog is not None:
-            from .model import cells
-
-            if i not in self.fog:
-                return Frame(title(k) + "，暂时读不到探索进度", bounds)
-            missing = {p for m in plan for p in cells(m)} & self.fog[i]
-            if missing:
-                return Frame(title(k) + f"，还需探索 {len(missing)} 个落子格", bounds)
-        if self.follow and k not in self.done and not skills_ready(k, self.done):
-            return Frame(title(k) + "  还缺前置技能", bounds)
         card = None
         if self.portrait != i:
             # 用同一帧原始像素显示卡面，识别仍使用统一分辨率。
@@ -360,7 +416,16 @@ class Tracker:
             box = (round(1091 * sx), round(109 * sy), round(1256 * sx), round(377 * sy))
             card = raw.crop(box).convert("RGB")
             self.portrait = i
-        return Frame(tag + "   " + title(k), bounds, pose, k, plan, card)
+        frame = Frame("", bounds, pose, k, card=card)
+        if self.follow:
+            return reference_frame(frame, k, self.done, self.fog)
+        if not self.plan:
+            frame.text = "锁定的工坊草稿为空。请先在工坊放置粒子，或切回精通参考摆法。"
+            return frame
+        tag = "已完成 · 练习" if k in self.done else "精通引导"
+        frame.text = tag + "   " + title(k)
+        frame.plan = self.plan
+        return frame
 
 
 def watch(stop, tracker, send, connect=Player):

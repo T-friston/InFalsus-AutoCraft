@@ -136,11 +136,15 @@ def _grid():
     )
 
 
-def _minimum_zoom(im):
+def _minimum_zoom(im, center=(640, 360)):
     # 最小缩放的六边形横距为 19.2 px，上下边距中心约 11 px。
     # 检查整屏边线是否在预期位置，避免只见一两个色格时误认放大图。
     gray = np.asarray(im.convert("L")).clip(0, 85)
     _, _, x, y = np.asarray(_grid()).T
+    # 只需要网格相位。按两列、一个纵向格距取余，避免平移后采样出界。
+    x = np.rint(x + ((center[0] - 640 + 19.2) % 38.4 - 19.2)).astype(int)
+    height = 2 * 19.2 / 3**0.5
+    y = np.rint(y + ((center[1] - 360 + height / 2) % height - height / 2)).astype(int)
 
     def band(start, stop):
         dy = np.arange(start, stop)[:, None] * np.array([-1, 1])
@@ -175,6 +179,17 @@ def _revealed(im):
     return seen
 
 
+def label_distance(im, i):
+    """核对左上卡名及两侧颜色。被置顶挑战遮住、没有字形样本时不能作为依据。"""
+    board = BOARDS[i]
+    if color(im.getpixel((36, 77)), 18) != board["color"]:
+        return 128
+    icon = ImageStat.Stat(im.crop((1091, 125, 1108, 143))).mean
+    if (color(icon) or color(icon, 18)) != board["color"]:
+        return 128
+    return _title_distance(im, board)
+
+
 def matches_identity(im, i, hidden=None):
     """仅用于查找待探索配方。要求制成页、空棋盘、初始中心、最小缩放。"""
     from .automatic import matches
@@ -186,15 +201,9 @@ def matches_identity(im, i, hidden=None):
         or not 0 <= i < len(BOARDS)
     ):
         return False
-    board = BOARDS[i]
     if not matches(im, "棋盘") or not _empty(im):
         return False
-    if color(im.getpixel((36, 77)), 18) != board["color"]:
-        return False
-    icon = ImageStat.Stat(im.crop((1091, 125, 1108, 143))).mean
-    if (color(icon) or color(icon, 18)) != board["color"]:
-        return False
-    distance = _title_distance(im, board)
+    distance = label_distance(im, i)
     if distance is not None and distance > 18:
         # 缩放会改变字形。仅在存档预计可见的色格实际出现时允许小幅文字偏差。
         if distance > 28 or hidden is None:

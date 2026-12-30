@@ -6,6 +6,7 @@ import os
 import threading
 import time
 from collections import Counter
+from dataclasses import replace
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
@@ -54,6 +55,7 @@ from .cleaner import Cleaner
 from .desktop import targets, viewport
 from .encounter import analyze, battle_lines
 from .exploration import Explorer, schedule
+from .hud_placement import place_tracked
 from .model import (
     BOARDS,
     COLORS,
@@ -89,7 +91,7 @@ from .share_dialog import ShareDialog
 from .solve_dialog import SolveDialog
 from .solver import efficiency, estimated_values, orphan_count
 from .stock import pick_stacks, read_stock
-from .tracking import Frame, Tracker, locate, watch
+from .tracking import Frame, Tracker, reference_frame, watch
 
 # 只列实际执行制成并核对过进度的项。新增配方不会自动标为已验证。
 VERIFIED = frozenset(
@@ -366,6 +368,8 @@ class Studio(QMainWindow):
         self.busy = False
         self.stop = threading.Event()
         self.guide = Guide()
+        self.hud_choice = ""
+        self.guide.panel.mastery_handler = self.mastery_from_hud
         self.guide.panel.place_handler = self.place_from_hud
         self.guide.panel.clean_handler = self.clean_from_hud
         self.hud_enabled = True
@@ -1917,6 +1921,39 @@ class Studio(QMainWindow):
             request=frame,
         )
 
+    def mastery_from_hud(self, frame, choice):
+        """只改变引导目标。摆放仍须在新方案下单独确认。"""
+        if (
+            self.busy
+            or self.closing
+            or frame is not self.guide.panel.frame
+            or frame.scene != "拼豆"
+            or not frame.pose
+            or not self.guide.foreground()
+        ):
+            return
+        key = choice or frame.auto_key
+        if key not in TASKS or index(key) != frame.pose.board:
+            return
+        was_draft = self.source.currentIndex() == 1
+        self.source.setCurrentIndex(0)
+        self.select(key)
+        following = self.follow.isChecked()
+        self.hud_choice = choice if following else ""
+        if was_draft or not following:
+            # 锁定模式的监听器持有固定方案。更换后丢弃之前排队的画面。
+            self.start_hud()
+            return
+        shown = reference_frame(
+            frame,
+            key,
+            self.done,
+            self.fog,
+            auto_key=(frame.auto_key or frame.key) if choice else "",
+        )
+        self.hudstate.setText(shown.text)
+        self.guide.present(shown)
+
     def place_from_hud(self, frame):
         panel = self.guide.panel
         if self.busy or self.closing or frame is not panel.frame:
@@ -1971,8 +2008,7 @@ class Studio(QMainWindow):
         self.fill_map.setEnabled(False)
         for w in (self.source, self.follow, self.hudselect):
             w.setEnabled(False)
-        i, key, high = (
-            self.i,
+        key, high = (
             self.key,
             self.high.isChecked() and self.stack.currentIndex() == 2,
         )
@@ -1995,22 +2031,7 @@ class Studio(QMainWindow):
                     return
                 if request is not None:
                     player = Explorer(self.stop, self.message.emit)
-                    player.hidden = (fog or {}).get(i, frozenset())
-                    for _ in range(2):
-                        player.wait(0.22)
-                        im = player.capture()
-                        if request.bounds != player.bounds or not matches(im, "棋盘"):
-                            raise InterruptedError(
-                                "画面变了，已停止。请重新打开制成页。"
-                            )
-                        current = locate(im, fog=fog)
-                        if (
-                            not current
-                            or current.board != i
-                            or abs(current.unit - 19.2) > 0.5
-                        ):
-                            raise InterruptedError("请核对卡名并把棋盘缩到最小。")
-                    player.run(i, plan, TASKS[key]["center"], False, False)
+                    place_tracked(player, request, plan, fog)
                     result = "已摆完，核对好后再点「制成」。"
                     return
                 self.message.emit(
@@ -2078,7 +2099,12 @@ class Studio(QMainWindow):
                 elif mode == "制成":
                     player.craft_one(key, plan, high)
                 else:
-                    player.run(i, plan, TASKS[key]["center"], high, mode == "检查")
+                    frame = Frame(
+                        "拼豆", bounds=player.bounds, key=key, plan=tuple(plan)
+                    )
+                    place_tracked(
+                        player, frame, plan, fog, high=high, inspect=mode == "检查"
+                    )
             except (OSError, ValueError, RuntimeError, ctypes.ArgumentError) as ex:
                 if mode in ("小窗清理", "自动清理"):
                     result = str(ex)
@@ -2105,6 +2131,7 @@ class Studio(QMainWindow):
         if self.hud_enabled:
             self.start_hud()
         else:
+            self.hud_choice = ""
             self.pause_hud()
             self.overlaybtn.setText("开启游戏小窗")
             self.hudstate.setText("小窗已关闭。点下方按钮可恢复。")
@@ -2121,6 +2148,8 @@ class Studio(QMainWindow):
             if len(saves) == 1:
                 self.file = saves[0]
         follow = self.follow.isChecked() and self.source.currentIndex() == 0
+        if not follow:
+            self.hud_choice = ""
         plan = tuple(map(tuple, self.active_plan()))
         config = (self.file, follow, None if follow else (self.key, plan))
         if self.hud_config == config and self.hud_stop and not self.hud_stop.is_set():
@@ -2217,6 +2246,16 @@ class Studio(QMainWindow):
             if hasattr(self, "portrait") and self.i == frame.pose.board:
                 self.portrait.art = pix
                 self.portrait.update()
+        if frame.scene == "拼豆" and frame.pose:
+            # 在主线程应用手选项，防止识别线程发回的推荐项顶掉玩家的选择。
+            if self.hud_choice and index(self.hud_choice) != frame.pose.board:
+                self.hud_choice = ""
+            if self.source.currentIndex() == 1:
+                frame = replace(frame, draft=True)
+            elif self.hud_choice and self.follow.isChecked() and frame.key:
+                frame = reference_frame(
+                    frame, self.hud_choice, self.done, self.fog, auto_key=frame.key
+                )
         if (
             frame.key
             and frame.key != self.key
