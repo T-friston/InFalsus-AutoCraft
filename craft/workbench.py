@@ -43,6 +43,7 @@ from PySide6.QtWidgets import (
 from .automatic import QueuePlayer, matches, planned
 from .board import INK, Board, Guide, symbol, tile_icon
 from .desktop import targets
+from .encounter import analyze, forecast
 from .model import (
     BOARDS,
     COLORS,
@@ -66,6 +67,7 @@ from .model import (
 )
 from .panels import Metrics, Portrait
 from .planning import battle, cleanup, materials
+from .stock import read_stock
 from .tracking import Tracker, watch
 
 
@@ -253,6 +255,13 @@ class Studio(QMainWindow):
         self.busy = False
         self.stop = threading.Event()
         self.guide = Guide()
+        self.hud_enabled = True
+        self.hud_stop = None
+        self.hud_config = None
+        self.stock_stamp = None
+        self.last_reading = None
+        self.closing = False
+        self.live = workspace is None
         self.observed.connect(self.on_frame)
         self.portraits = {}
         self.mode = ""
@@ -346,6 +355,8 @@ class Studio(QMainWindow):
                 TASKS
             ):
                 self.order = d["order"]
+            self.hud_enabled = bool(d.get("hud_enabled", True))
+            self.guide.panel.restore(d.get("hud", {}))
             self.dark = bool(d.get("dark"))
             self.room_dark = bool(d.get("room_dark", True))
             self.scale = max(14, min(20, int(d.get("scale", 16))))
@@ -372,6 +383,8 @@ class Studio(QMainWindow):
             "order": self.order,
             "drafts": self.drafts,
             "bookmarks": self.bookmarks,
+            "hud_enabled": self.hud_enabled,
+            "hud": self.guide.panel.settings(),
             "dark": self.dark,
             "room_dark": self.room_dark,
             "scale": self.scale,
@@ -386,6 +399,8 @@ class Studio(QMainWindow):
             "UnityWndClass", "In Falsus"
         )
         self.connection.setText("●  游戏已启动" if ok else "○  游戏未启动")
+        if self.live and self.hud_enabled and not self.busy and not self.closing:
+            self.start_hud()
 
     def page(self):
         w = QWidget()
@@ -605,6 +620,7 @@ class Studio(QMainWindow):
             self.log(str(exc))
             return False
         self.file = path
+        self.sync_stock(True)
         self.full.setChecked(False)
         self.chosen -= self.done
         self.rebuild()
@@ -1002,7 +1018,7 @@ class Studio(QMainWindow):
         l = self.page()
         guide = panel(l, 55)
         r = row(guide)
-        label(r, "拼豆浮窗", "title")
+        label(r, "游戏助手", "title")
         r.addStretch()
         button(r, "读取进度", self.read)
         button(r, "推荐下一项", self.recommend)
@@ -1021,26 +1037,33 @@ class Studio(QMainWindow):
         self.hudboard = widget(guide, Board(), 1)
         label(
             guide,
-            "浮窗会等待游戏，切出时自动隐藏。选择草稿或取消跟随，可锁定当前方案。自动摆放需先打开空棋盘并缩至最小。",
+            "打开助手后，游戏在前台就会显示小窗。拖动标题栏换位置，点右上角收起。小窗不会替你点击或消耗材料。",
             "muted",
             True,
         )
         self.hudstate = label(
             guide,
-            "浮窗未开启    ·    F6 / F7 翻步    F8 全图    F9 隐藏    长按 Esc 退出",
+            "游戏小窗已关闭。点下方按钮可恢复。",
             "tip",
             True,
         )
         self.high = widget(guide, QCheckBox("单张摆放或制成时优先使用最高效能"))
         r = row(guide)
-        self.overlaybtn = button(
-            r, "开启游戏浮窗", lambda: self.run_one("浮窗"), "start"
-        )
+        self.overlaybtn = button(r, "开启游戏小窗", self.toggle_hud, "start")
         button(r, "自动摆放此方案", lambda: self.run_one("摆放"))
         button(r, "自动制成", lambda: self.run_one("制成"))
         right = panel(l, 45)
-        label(right, "战前估算", "title")
-        label(right, "普通对战  ·  使用选卡后双方的有效攻防合计。", "muted", True)
+        top = row(right)
+        label(top, "战前判断", "title")
+        top.addStretch()
+        button(top, "读取配卡截图", self.open_shot)
+        self.live_result = label(
+            right,
+            "打开游戏的卡牌配置页，自动读取双方总攻防。也可直接选择本机截图。",
+            "tip",
+            True,
+        )
+        label(right, "以下可手动校正，用于估算共鸣效果。", "muted", True)
         grid = QGridLayout()
         grid.setSpacing(12)
         right.addLayout(grid)
@@ -1072,6 +1095,63 @@ class Studio(QMainWindow):
             True,
         )
         right.addStretch()
+
+    def open_shot(self):
+        file = QFileDialog.getOpenFileName(
+            self, "选择完整的卡牌配置截图", "", "截图 (*.png *.jpg *.jpeg *.bmp *.webp)"
+        )[0]
+        if file:
+            self.import_shot(file)
+
+    def import_shot(self, file):
+        from PIL import Image
+
+        try:
+            with Image.open(file) as im:
+                if (
+                    im.width * im.height > 35_000_000
+                    or abs(im.width / im.height - 16 / 9) > 0.02
+                ):
+                    raise ValueError
+                v = analyze(im.convert("RGB"))
+            if v is None:
+                raise ValueError
+        except (OSError, ValueError, Image.DecompressionBombError):
+            self.live_result.setText("没有读全四项总攻防。请选择完整的 16∶9 配卡截图。")
+            self.last_reading = None
+            for field in self.fields:
+                field.setValue(0)
+            return False
+        self.show_battle(v, "截图")
+        return True
+
+    def show_battle(self, v, origin):
+        z = forecast(v)
+        msg = f"{origin}   {v.song or v.mode}   ·   {z.result}"
+        if z.output <= 1:
+            msg += f"\n不计共鸣，输出需基础分 ≥ {z.score:,}"
+        if z.misses >= 0:
+            msg += (
+                f"\n零 NEAR 时 BREAK ≤ {z.misses} / {z.notes}"
+                if v.notes
+                else f"\n零 NEAR 时 BREAK 占比 ≤ {z.misses / 100:.2f}%"
+            )
+        msg += "\n只估算遭遇，未计技能和额外加分。"
+        self.live_result.setText(msg)
+        self.last_reading = v
+        for w, x in zip(
+            self.fields,
+            [v.attack, v.defense, v.enemy_attack, v.enemy_defense, v.notes, 0, 0],
+        ):
+            w.blockSignals(True)
+            w.setValue(x)
+            w.blockSignals(False)
+        if v.notes:
+            self.calculate()
+        else:
+            self.result.setText(
+                "当前谱面音符数未知，按占比判断。可填音符数估算具体个数。"
+            )
 
     def calculate(self):
         try:
@@ -1317,28 +1397,15 @@ class Studio(QMainWindow):
             return
         if os.name != "nt":
             return self.log("需要在 Windows 运行游戏助手。")
-        self.mode = mode
-        tracker = None
         if mode == "浮窗":
-            follow = self.follow.isChecked() and self.source.currentIndex() == 0
-            if not follow and not plan:
-                return self.log("当前草稿为空，先放置粒子或选择精通参考摆法。")
-            file = self.file
-            if not file:
-                saves = list(
-                    (Path.home() / "AppData/LocalLow/lowiro/infalsus").glob(
-                        "*/release/savestate_V6.sav"
-                    )
-                )
-                file = saves[0] if len(saves) == 1 else None
-                self.file = file
-            tracker = Tracker(self.key, plan, follow, self.done, file)
+            self.toggle_hud()
+            return
+        self.pause_hud()
+        self.mode = mode
         self.busy = True
         self.stop.clear()
-        if tracker:
-            self.guide.begin(self.stop)
-            self.hudstate.setText("等待游戏进入前台    ·    无需倒计时")
-            self.log("浮窗监听中。F6 / F7 翻步，F8 全图，F9 隐藏，长按 Esc 退出。")
+        self.overlaybtn.setEnabled(False)
+        self.hudstate.setText("自动任务期间暂停小窗，结束后自动恢复。")
         self.runbutton.setText("停止任务")
         self.overlaybtn.setText("停止")
         self.list.setDragEnabled(False)
@@ -1355,10 +1422,6 @@ class Studio(QMainWindow):
         def work():
             result = None
             try:
-                if tracker:
-                    watch(self.stop, tracker, self.observed.emit)
-                    result = "游戏浮窗已关闭"
-                    return
                 self.message.emit(f"{mode}已就绪，等待切到游戏对应界面，Esc 取消")
                 end = time.monotonic() + 60
                 last = None
@@ -1400,8 +1463,83 @@ class Studio(QMainWindow):
 
         threading.Thread(target=work, daemon=True).start()
 
-    def on_frame(self, frame):
-        if not self.busy or self.mode != "浮窗" or self.stop.is_set():
+    def pause_hud(self):
+        if self.hud_stop is not None:
+            self.hud_stop.set()
+        self.guide.finish()
+        self.hud_stop = None
+        self.hud_config = None
+
+    def toggle_hud(self):
+        if self.busy:
+            return
+        self.hud_enabled = self.hud_stop is None
+        if self.hud_enabled:
+            self.start_hud()
+        else:
+            self.pause_hud()
+            self.overlaybtn.setText("开启游戏小窗")
+            self.hudstate.setText("小窗已关闭。点下方按钮可恢复。")
+
+    def start_hud(self):
+        if self.busy or self.closing or os.name != "nt":
+            return
+        if not self.file:
+            saves = list(
+                (Path.home() / "AppData/LocalLow/lowiro/infalsus").glob(
+                    "*/release/savestate_V6.sav"
+                )
+            )
+            if len(saves) == 1:
+                self.file = saves[0]
+        follow = self.follow.isChecked() and self.source.currentIndex() == 0
+        plan = tuple(map(tuple, self.active_plan()))
+        config = (self.file, follow, None if follow else (self.key, plan))
+        if self.hud_config == config and self.hud_stop and not self.hud_stop.is_set():
+            return
+        self.pause_hud()
+        self.hud_config = config
+        self.guide.panel.sync(self.guide.panel.stock, self.done)
+        self.hud_stop = stop = threading.Event()
+        tracker = Tracker(self.key, plan, follow, self.done, self.file)
+        self.guide.begin(stop)
+        self.hudstate.setText("等待游戏进入前台。可在任何页面打开库存。")
+        self.overlaybtn.setText("关闭游戏小窗")
+
+        def monitor():
+            try:
+                watch(stop, tracker, lambda f: self.observed.emit((stop, f)))
+            except (RuntimeError, OSError, ValueError) as ex:
+                if not stop.is_set():
+                    self.message.emit("小窗等待重连   " + str(ex))
+            finally:
+                stop.set()
+
+        threading.Thread(target=monitor, daemon=True).start()
+
+    def sync_stock(self, force=False):
+        stock = self.guide.panel.stock
+        if self.file:
+            try:
+                stamp = (str(self.file), Path(self.file).stat().st_mtime_ns)
+                if stamp != self.stock_stamp or force:
+                    stock = read_stock(self.file)
+                    self.stock_stamp = stamp
+                    self.stock = dict(stock.counts)
+                    self.palette()
+            except (OSError, ValueError):
+                self.stock_stamp = None
+                stock = None
+        if (
+            force
+            or stock is not self.guide.panel.stock
+            or self.guide.panel.done != self.done
+        ):
+            self.guide.panel.sync(stock, self.done)
+
+    def on_frame(self, item):
+        stop, frame = item
+        if self.hud_stop is not stop or stop.is_set() or self.busy or self.closing:
             return
         if frame.progress is not None and self.file:
             self.done = set(frame.progress)
@@ -1409,6 +1547,12 @@ class Studio(QMainWindow):
             self.chosen -= self.done
             self.rebuild()
             self.render()
+        self.sync_stock()
+        if frame.loadout is not None and frame.loadout != self.last_reading:
+            self.show_battle(frame.loadout, "游戏")
+        if frame.scene == "配卡" and not frame.loadout and frame.bounds:
+            self.last_reading = None
+            self.live_result.setText("当前配卡总数未读全，等待稳定画面。")
         if frame.card is not None:
             from PySide6.QtGui import QImage, QPixmap
 
@@ -1433,15 +1577,10 @@ class Studio(QMainWindow):
             and self.source.currentIndex() == 0
         ):
             self.select(frame.key)
-        self.hudstate.setText(frame.text + "    ·    F9 隐藏    长按 Esc 退出")
+        self.hudstate.setText(frame.text + "    ·    拖动标题栏移动，点小窗切换功能")
         self.guide.present(frame)
 
     def end(self, result):
-        if self.mode == "浮窗":
-            self.guide.finish()
-            self.hudstate.setText(
-                "浮窗未开启    ·    F6 / F7 翻步    F8 全图    F9 隐藏    长按 Esc 退出"
-            )
         self.mode = ""
         self.hudselect.setEnabled(True)
         self.source.setEnabled(True)
@@ -1449,8 +1588,9 @@ class Studio(QMainWindow):
         if isinstance(result, str):
             self.log(result)
         self.busy = False
+        self.overlaybtn.setEnabled(True)
         self.runbutton.setText("开始任务")
-        self.overlaybtn.setText("开启游戏浮窗")
+        self.overlaybtn.setText("开启游戏小窗")
         self.list.setEnabled(True)
         self.list.setDragEnabled(True)
         self.runmode.setEnabled(True)
@@ -1466,13 +1606,13 @@ class Studio(QMainWindow):
     def cancel(self):
         if self.focused:
             self.focus()
-            if self.mode == "浮窗":
-                return
-        self.stop.set()
-        if self.guide.timer.isActive():
-            self.guide.finish()
+        if self.busy:
+            self.stop.set()
 
     def closeEvent(self, e):
+        self.closing = True
+        self.timer.stop()
+        self.pause_hud()
         self.focused = False
         self.cancel()
         if self.busy:
@@ -1486,7 +1626,10 @@ class Studio(QMainWindow):
                 QMessageBox.question(self, "草稿未保存", str(ex) + "\n仍然退出？")
                 != QMessageBox.StandardButton.Yes
             ):
+                self.closing = False
+                self.timer.start()
                 e.ignore()
                 return
+        self.guide.panel.close()
         self.guide.close()
         e.accept()

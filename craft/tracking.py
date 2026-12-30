@@ -10,6 +10,7 @@ from PIL import ImageChops, ImageStat
 
 from .automatic import matches
 from .desktop import Player
+from .encounter import Loadout, analyze, is_loadout, playing, song_screen
 from .model import (
     BOARDS,
     COLORS,
@@ -42,6 +43,9 @@ class Frame:
     plan: tuple = ()
     card: object = None
     progress: frozenset | None = None
+    scene: str = "拼豆"
+    loadout: Loadout | None = None
+    detail: object = None
 
 
 def candidates(im):
@@ -238,8 +242,30 @@ class Tracker:
                     if key
                     else "精通已完成，可以任选配方练习",
                     bounds,
+                    scene="配方",
                 )
-            return Frame("已连接游戏，等待打开配方或制成面板")
+            if is_loadout(im):
+                v = analyze(source if source is not None else im, im)
+                return Frame(
+                    "已读取双方攻防" if v else "等四个攻防总数清晰后自动重读",
+                    bounds,
+                    scene="配卡",
+                    loadout=v,
+                )
+            song = song_screen(im, source)
+            if song:
+                return Frame(
+                    "  ·  ".join(song),
+                    bounds,
+                    scene="选曲",
+                    detail=(
+                        im.crop((502, 394, 775, 441)),
+                        im.crop((454, 621, 602, 659)),
+                    ),
+                )
+            if playing(im):
+                return Frame("演奏中", bounds, scene="演奏")
+            return Frame("游戏已连接", bounds, scene="游戏")
         sample = im.crop((239, 68, 1066, 551)).resize((116, 68))
         if (
             self.last is not None
@@ -276,6 +302,10 @@ class Tracker:
                 bounds,
             )
         plan = tuple(TASKS[k]["plan"]) if self.follow else self.plan
+        if not plan:
+            return Frame(
+                "锁定的工坊草稿为空。请先在工坊放置粒子，或切回精通参考摆法。", bounds
+            )
         tag = "已完成 · 练习" if k in self.done else "精通引导"
         if self.follow and any(shortage(needs(k), levels(i, self.done))):
             return Frame(
@@ -297,6 +327,8 @@ def watch(stop, tracker, send, connect=Player):
     previous = None
     last_sent = 0
     last_done = None
+    if isinstance(tracker, Tracker):
+        tracker.refresh()
     while not stop.is_set():
         try:
             p = connect(stop, lambda text: None)
@@ -314,7 +346,15 @@ def watch(stop, tracker, send, connect=Player):
         if last_done != tracker.done:
             last_done = frozenset(tracker.done)
             frame.progress = last_done
-        state = (frame.text, frame.bounds, frame.pose, frame.key, last_done)
+        state = (
+            frame.text,
+            frame.bounds,
+            frame.pose,
+            frame.key,
+            last_done,
+            frame.scene,
+            frame.loadout,
+        )
         if (
             previous != state
             or frame.card is not None
@@ -323,4 +363,4 @@ def watch(stop, tracker, send, connect=Player):
             send(frame)
             last_sent = time.monotonic()
             previous = state
-        stop.wait(0.22 if frame.bounds else 0.45)
+        stop.wait(0.24 if frame.bounds and frame.scene in ("拼豆", "配卡") else 0.52)

@@ -3,9 +3,8 @@
 import ctypes
 import math
 import os
-import time
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -20,7 +19,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QWidget
 
-from .model import BOARDS, COLORS, NAMES, SHAPES, cells, project
+from .model import BOARDS, COLORS, SHAPES, cells, project
 
 INK = dict(zip(COLORS, ["#ec5169", "#eba321", "#13b488", "#4389ec", "#9962e9"]))
 MID = Qt.AlignmentFlag.AlignCenter
@@ -451,20 +450,21 @@ class Guide(QWidget):
         self.timer.timeout.connect(self.tick)
         self.step = 0
         self.full = False
-        self.down = set()
+        from .companion import Companion
+
+        self.panel = Companion(self)
         self.plan = []
 
         self.key = ""
         self.bounds = ()
-        self.paused = False
+        self.markers = True
 
     def begin(self, stop):
         self.stop = stop
         self.key = ""
         self.bounds = ()
-        self.escape_since = None
-        self.down.clear()
-        self.paused = self.full = False
+        self.markers = True
+        self.full = False
         self.step = 0
         self.timer.start(40)
 
@@ -472,7 +472,8 @@ class Guide(QWidget):
         if not self.timer.isActive() or self.stop.is_set():
             return
         self.name = frame.text
-        if not frame.bounds or self.paused or not self.foreground():
+        if not frame.bounds or not self.foreground():
+            self.panel.hide()
             self.hide()
             return
         if frame.pose:
@@ -520,9 +521,12 @@ class Guide(QWidget):
                 self.setGeometry(a, b, c - a, d - b)
                 self.show()
         self.update()
+        self.panel.present(frame, self.geometry(), self.screen())
 
     def finish(self):
         self.timer.stop()
+        self.panel.hide()
+        self.panel.frame = None
         self.hide()
         self.plan = []
 
@@ -538,47 +542,15 @@ class Guide(QWidget):
             self.finish()
             return
         if not self.foreground():
+            self.panel.hide()
             self.hide()
-            self.down.clear()
-            self.escape_since = None
-            return
-        u = ctypes.windll.user32
-        now = {k for k in (27, 117, 118, 119, 120) if u.GetAsyncKeyState(k) & 32768}
-        if 27 in now:
-            if self.escape_since is None:
-                self.escape_since = time.monotonic()
-            elif time.monotonic() - self.escape_since >= 0.7:
-                self.stop.set()
-                self.finish()
-                return
-        else:
-            self.escape_since = None
-        for k in now - self.down - {27}:
-            if k == 120:
-                self.paused = not self.paused
-                self.hide()
-            elif k == 119:
-                self.full = not self.full
-            elif self.plan:
-                self.step = max(
-                    0, min(len(self.plan) - 1, self.step + (1 if k == 118 else -1))
-                )
-            self.update()
-        self.down = now
 
     def paintEvent(self, e):
+        if not self.plan or not self.markers:
+            return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.scale(self.width() / 1280, self.height() / 720)
-        if not self.plan:
-            p.setBrush(color("#061722", 232))
-            p.setPen(QPen(color("#8ccede", 180), 1))
-            p.drawRoundedRect(QRectF(328, 4, 624, 36), 4, 4)
-            p.setPen(color("#dcf8ff"))
-            p.setFont(font(14, True))
-            p.drawText(QRectF(328, 4, 624, 36), MID, self.name + "    ·    F9 隐藏")
-            p.end()
-            return
         p.save()
         p.setClipRect(QRectF(230, 55, 838, 503))
         for j, m in enumerate(self.plan):
@@ -600,27 +572,4 @@ class Guide(QWidget):
             p.setBrush(QColor("#ffffff"))
             p.drawEllipse(QPointF(x, y), 4, 4)
         p.restore()
-        k = self.plan[self.step][0]
-        p.setBrush(color("#111827", 236))
-        p.setPen(QPen(color("#91a7bc", 145), 1))
-        p.drawRoundedRect(QRectF(431, 5, 598, 55), 9, 9)
-        p.drawPixmap(
-            QRectF(442, 10, 55, 44),
-            tile_icon(k).pixmap(QSize(112, 92)),
-            QRectF(0, 0, 112, 92),
-        )
-        p.setPen(color("#ffffff"))
-        p.setFont(font(15, True))
-        p.drawText(
-            504,
-            29,
-            f"{self.name}      {self.step + 1} / {len(self.plan)}     {NAMES[k[0]]}色 {k[1]} 号",
-        )
-        p.setFont(font(12))
-        p.setPen(color("#cdd7e8"))
-        p.drawText(
-            504,
-            48,
-            "F6 上一步     F7 下一步     F8 全图     F9 隐藏 / 显示     长按 Esc 退出",
-        )
         p.end()
