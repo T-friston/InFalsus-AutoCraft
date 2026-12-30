@@ -4,9 +4,9 @@
 
 **[下载 Windows 版](https://github.com/T-friston/InFalsus-AutoCraft/releases/latest/download/InFalsus-AutoCraft-Windows-x64.zip)**　·　[更新记录](https://github.com/T-friston/InFalsus-AutoCraft/releases)　·　[详细用法](docs/guide.md)　·　[反馈问题](https://github.com/T-friston/InFalsus-AutoCraft/issues)
 
-Windows 10 / 11 x64，实测 Windows 11。把 ZIP **全部解压**到任意文件夹，双击 `InFalsus-AutoCraft.exe`。不用装 Python，也不用放进游戏目录。
+Windows 10 / 11 x64，实测 Windows 11。把 ZIP **全部解压**到任意文件夹，双击 `InFalsus-AutoCraft.exe`。
 
-下文按 v0.2.1 编写，下载前可以在[更新记录](https://github.com/T-friston/InFalsus-AutoCraft/releases)里核对版本。
+
 
 ## 作者
 
@@ -59,10 +59,10 @@ Windows 10 / 11 x64，实测 Windows 11。把 ZIP **全部解压**到任意文�
 
 目前精通和探索大部分已经测试完毕，欢迎提出功能建议和 bug 修复。
 
-我的测试档分批做到了 **85 项精通和 42 张配方全部探索**。其中 82 项精通在这套脚本上实机测过，从零到满进度一次不停地跑完只做了离线回放。遇到问题，麻烦带上卡名、分辨率、最后几行日志和截图，别上传个人存档。
+
 
 ## 友情链接
 
-[InFalsusPerfPatch · In Falsus 性能修复](https://github.com/nanagokyuu/InFalsusPerfPatch)　移动鼠标掉帧、打 BOSS 卡顿的话，可以看看这个项目。小助手可以独立使用。
+[InFalsusPerfPatch · In Falsus 性能修复](https://github.com/nanagokyuu/InFalsusPerfPatch)　移动鼠标掉帧、 游玩的时候卡顿的话，可以看看这个项目。
 
 非官方工具。原创代码采用 [MIT 许可](LICENSE)。[从源码运行和打包](docs/guide.md#从源码运行)　·　[第三方组件](docs/third-party.md)
