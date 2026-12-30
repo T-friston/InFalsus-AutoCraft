@@ -45,6 +45,22 @@ class TrackingTests(unittest.TestCase):
                 self.assertEqual(pose.board, i)
                 self.assertAlmostEqual(pose.unit, 19.2, places=3)
 
+    def test_recognize_partially_explored_board(self):
+        if __package__:
+            from .fog_fixture import FOG
+        else:
+            from fog_fixture import FOG
+
+        i = 23
+        im = screen(i)
+        d = ImageDraw.Draw(im)
+        for q, r in FOG[i]:
+            x, y = project(q, r, 19.2, (640, 360))
+            d.ellipse((x - 10, y - 10, x + 10, y + 10), fill="#111519")
+        pose = locate(im, fog=FOG)
+        self.assertIsNotNone(pose)
+        self.assertEqual(pose.board, i)
+
     def test_pin_and_zoom(self):
         im = screen(1, 26.6, (610, 216), True)
         pose = locate(im)
@@ -73,6 +89,16 @@ class TrackingTests(unittest.TestCase):
         own = locked.inspect(screen(0), BOUNDS)
         self.assertEqual(own.plan, (("r1", 0, 0),))
         self.assertEqual(own.key, "0.2")
+
+    @patch("craft.tracking.matches", side_effect=lambda im, name: name == "配方")
+    @patch("craft.tracking.inventory_page", return_value=False)
+    def test_missing_recipe_not_completion(self, _page, _):
+        tracker = Tracker("0.1", [], True, set(TASKS) - {"0.1"}, None)
+        tracker.fog = {1: frozenset()}
+        tracker.update_route()
+        f = tracker.inspect(None, BOUNDS)
+        self.assertIn("配方", f.text)
+        self.assertNotIn("已完成", f.text)
 
     def test_reconnect_without_clicks(self):
         ok = Mock(bounds=BOUNDS)
@@ -120,7 +146,7 @@ class TrackingTests(unittest.TestCase):
             self.assertIn("建议", f.text)
             t.inspect(None, BOUNDS)
             self.assertEqual(t.done, {"0.1"})
-            self.assertIn("已完成", t.inspect(None, BOUNDS).text)
+            self.assertIn("精通已全部完成", t.inspect(None, BOUNDS).text)
             self.assertEqual(read.call_count, 3)
 
 

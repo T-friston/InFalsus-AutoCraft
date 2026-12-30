@@ -11,7 +11,7 @@ from PIL import Image, ImageDraw
 
 from craft.automatic import STATES, challenge_lit
 from craft.binview import number
-from craft.desktop import Player, targets
+from craft.desktop import Player, placed, targets
 from craft.encounter import GLYPHS
 from craft.model import BOARDS, TASKS, index, project
 from craft.tracking import locate
@@ -75,13 +75,53 @@ def glyph(d, width, height=13, ink=206):
 
 
 class ResolutionTests(unittest.TestCase):
-    def test_reject_small_or_mismatched_window_before_input(self):
-        for size in ((1279, 720), (1280, 719), (1024, 576), (1920, 1200), (3440, 1440)):
+    def test_last_piece_disappears_and_next_page_moves_left(self):
+        player = Mock()
+        with patch(
+            "craft.desktop.page",
+            side_effect=[["r7", "y7", "y8"], ["r7", "y8"], ["r7", "y8"], ["b5", "b7"]],
+        ):
+            self.assertEqual(Player.find_piece(player, "y7", 0, 0), (0, 1))
+            self.assertEqual(Player.find_piece(player, "y8", 0, 1), (0, 1))
+            player.click.assert_not_called()
+            self.assertEqual(Player.find_piece(player, "b5", 0, 1), (1, 0))
+            player.click.assert_called_once()
+
+    def test_ambiguous_or_missing_piece_aborts(self):
+        for row in [["p7", "p7"], ["p6", None]]:
+            player = Mock()
+            with (
+                patch("craft.desktop.page", return_value=row),
+                self.assertRaises(InterruptedError),
+            ):
+                Player.find_piece(player, "p7", 0, 0)
+            player.click.assert_not_called()
+
+    def test_hover_is_not_a_placement(self):
+        empty = Image.new("RGB", (1280, 720))
+        after = empty.copy()
+        ImageDraw.Draw(after).ellipse((631, 351, 649, 369), fill="purple")
+        self.assertFalse(placed(empty, after, 640, 360))
+        ImageDraw.Draw(after).rectangle((184, 333, 187, 339), fill="white")
+        self.assertTrue(placed(empty, after, 640, 360))
+        self.assertFalse(placed(empty, after, 480, 320))
+
+    def test_reject_small_window_before_input(self):
+        for size in ((1279, 720), (1280, 719), (1024, 576)):
             with self.subTest(size=size):
                 p = window(*size)
                 with self.assertRaises(ValueError):
                     p.move(640, 360)
                 p.u.mouse_event.assert_not_called()
+
+    def test_centered_game_area(self):
+        for size, expected in [
+            ((2400, 1080), (240, 0, 2160, 1080)),
+            ((1920, 1200), (0, 60, 1920, 1140)),
+            ((3440, 1440), (440, 0, 3000, 1440)),
+        ]:
+            with self.subTest(size=size):
+                self.assertEqual(window(*size, left=0, top=0).rect(), expected)
 
     def test_window_change_or_cover_aborts_before_input(self):
         p = window(1920, 1080)

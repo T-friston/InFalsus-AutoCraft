@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from craft.areas import AREA_KEYS
 from craft.model import BOARDS, read_fog, read_progress
 
 
@@ -67,6 +68,20 @@ class FogTests(unittest.TestCase):
             with self.subTest(size=len(invalid)):
                 self.path.write_bytes(invalid + good)
                 self.assertEqual(read_fog(self.path), {0: frozenset()})
+
+    def test_visible_but_unactivated_zone(self):
+        for i in (17, 20, 23, 27):
+            with self.subTest(board=i):
+                code = AREA_KEYS[i][0].encode() + b"-0000-0000-0000-000000000000"
+                board = record(i, board_points(i), [])
+                self.path.write_bytes(board + code + progress(1))
+                self.assertFalse(read_fog(self.path, tiles_only=True)[i])
+                self.assertEqual(
+                    read_fog(self.path)[i],
+                    frozenset(map(tuple, BOARDS[i]["zones"][0][0])),
+                )
+                self.path.write_bytes(board + code + code + progress(1))
+                self.assertFalse(read_fog(self.path)[i])
 
     def test_duplicate_code_is_ambiguous(self):
         first = record(5, board_points(5), []) + progress(1)

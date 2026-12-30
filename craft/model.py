@@ -7,6 +7,8 @@ import struct
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from .areas import AREA_KEYS
+
 DATA = json.loads(Path(__file__).with_name("data.json").read_text(encoding="utf-8"))
 BOARDS = DATA["boards"]
 TASKS = DATA["tasks"]
@@ -123,16 +125,27 @@ def needs(key):
     return evaluate(index(key), TASKS[key]["plan"])[1]
 
 
+INITIAL_COLORS = ("rp", "bg", "gy", "yr", "pb")
+
+
+def required_infusion(role, plan):
+    foreign = [k for k, _, _ in plan if k[0] not in INITIAL_COLORS[role]]
+    if not foreign:
+        return 0
+    return 3 if any(int(k[1:]) >= 7 for k in foreign) else 1
+
+
 def needs_infusion(key, done):
     role = BOARDS[index(key)]["role"]
-    initial = ("rp", "bg", "gy", "yr", "pb")[role]
-    if all(piece[0] in initial for piece, _, _ in TASKS[key]["plan"]):
-        return False
-    return not any(
-        k in TASKS
-        and BOARDS[index(k)]["role"] == role
-        and TASKS[k]["reward"].get("灌输")
+    required = required_infusion(role, TASKS[key]["plan"])
+    return infusion_level(role, done) < required
+
+
+def infusion_level(role, done):
+    return sum(
+        TASKS[k]["reward"].get("灌输", 0)
         for k in done
+        if k in TASKS and BOARDS[index(k)]["role"] == role
     )
 
 
@@ -172,6 +185,8 @@ def validate(i, plan):
     ):
         raise ValueError("配方编号或粒子数量不符")
     safe = {(x, y) for x, y, c in BOARDS[i]["map"]}
+    # 英雄需要在起始区和中央紫区间跨过六格空白。
+    reach = 6 if i == 39 else 5
     for item in plan:
         if not isinstance(item, (tuple, list)) or len(item) != 3:
             raise ValueError("粒子格式不符")
@@ -181,7 +196,7 @@ def validate(i, plan):
             or k not in SHAPES
             or type(x) != int
             or type(y) != int
-            or not any(abs(x - q) <= 5 and abs(y - r) <= 5 for q, r in safe)
+            or not any(abs(x - q) <= reach and abs(y - r) <= reach for q, r in safe)
         ):
             raise ValueError("未知粒子或超出棋盘")
     return [tuple(x) for x in plan]
@@ -234,8 +249,30 @@ def _read_hexes(block, offset, limit):
     return points, end
 
 
-def read_fog(file) -> dict[int, frozenset[tuple[int, int]]]:
-    """只返回能核实的未探索格。空集合表示已全部探索，缺项表示未知。"""
+def read_grid(file, i):
+    """探索还会扩大棋盘显示范围。新增外围格时，色区进度有可能不变。"""
+    records = [b for j, b in _recipe_blocks(file) if j == i]
+    if len(records) != 1:
+        raise ValueError("配方缺失或重复，不能核实探索范围")
+    return _read_hexes(records[0], 0, 10000)[0]
+
+
+def dormant_cells(i, block):
+    # 两份色区记录分别对应已发现和已激活的区域。只出现一次时，
+    # 有些格子已露出，但整组仍是灰色，不能给精通提供加成。
+    counts = Counter(
+        re.findall(rb"([0-9a-f]{8})-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", block)
+    )
+    return frozenset(
+        tuple(pt)
+        for code, (zone, _) in zip(AREA_KEYS[i], BOARDS[i]["zones"], strict=True)
+        if counts[code.encode()] == 1
+        for pt in zone
+    )
+
+
+def read_fog(file, *, tiles_only=False) -> dict[int, frozenset[tuple[int, int]]]:
+    """未探索格及尚未激活的色区。tiles_only 仅统计未探索格。缺项表示未知。"""
     result = {}
     seen = set()
     for i, block in _recipe_blocks(file):
@@ -250,11 +287,11 @@ def read_fog(file) -> dict[int, frozenset[tuple[int, int]]]:
             # 跳过显示范围坐标。已探索格与未探索格之间另有一个四字节字段。
             visible = struct.unpack_from("<I", block)[0]
             safe, end = _read_hexes(block, 4 + visible * 8, len(board))
-            fog, _ = _read_hexes(block, end + 4, len(board))
+            fog, end = _read_hexes(block, end + 4, len(board))
         except (struct.error, ValueError):
             continue
         if safe.isdisjoint(fog) and safe | fog == board:
-            result[i] = fog
+            result[i] = fog if tiles_only else fog | dormant_cells(i, block[end:])
     return result
 
 

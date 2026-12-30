@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import ImageChops, ImageStat
 
-from .automatic import exploration_issue, matches, next_mastery
+from .automatic import matches
 from .binview import inventory_page
 from .desktop import Player
 from .encounter import Loadout, analyze, is_loadout, playing, song_screen
@@ -23,6 +23,8 @@ from .model import (
     skills_ready,
     title,
 )
+from .recommend import recommend as recommend_mastery
+from .stock import read_stock
 from .vision import color
 
 
@@ -66,11 +68,12 @@ def candidates(im):
     ]
 
 
-@lru_cache(None)
-def layout(i):
+@lru_cache(96)
+def layout(i, hidden=frozenset()):
     points = [
         (x, -(y + x / 2) * 2 / 3**0.5, COLORS.index(c) + 1 if c else 0)
         for x, y, c in BOARDS[i]["map"]
+        if (x, y) not in hidden
     ]
     x, y, c = np.array(points, dtype=np.float32).T
     return x, y, c.astype(np.uint8)
@@ -96,9 +99,9 @@ def classified(im):
     return ids
 
 
-def fit(ids, i, poses, quick=False, fixed=False):
+def fit(ids, i, poses, quick=False, fixed=False, hidden=frozenset()):
     # 评价可见范围内的多处色块，同时惩罚把空白格误对到其他颜色的情况。
-    q, r, c = layout(i)
+    q, r, c = layout(i, hidden)
     if quick:
         keep = np.where(c != 0)[0]
         keep = keep[np.linspace(0, len(keep) - 1, min(len(keep), 24), dtype=int)]
@@ -141,7 +144,7 @@ def grid(xs, ys, us):
     )
 
 
-def locate(im, previous=None):
+def locate(im, previous=None, fog=None):
     possible = candidates(im)
     if not possible:
         return None
@@ -150,6 +153,19 @@ def locate(im, previous=None):
         possible.sort(key=lambda i: i != previous.board)
     best = None
     for i in possible:
+        if fog is not None and i not in fog:
+            continue
+        hidden = frozenset(fog[i]) if fog else frozenset()
+        if hidden:
+            from .identity import matches_identity
+
+            if matches_identity(im, i, hidden):
+                return Pose(i, 640, 360, 19.2)
+            if (
+                sum(bool(c) and (q, r) not in hidden for q, r, c in BOARDS[i]["map"])
+                < 6
+            ):
+                continue
         prior = previous if previous and previous.board == i else None
         center = [640, 360]
         anchors = [[640, 360, 19.2]]
@@ -159,7 +175,7 @@ def locate(im, previous=None):
         if prior:
             anchors.insert(0, [prior.x, prior.y, prior.unit])
         choices = np.asarray(anchors, dtype=np.float32)
-        scores = fit(ids, i, choices, fixed=True)
+        scores = fit(ids, i, choices, fixed=True, hidden=hidden)
         j = int(scores.argmax())
         if scores[j] > 0.67:
             return Pose(i, *map(float, choices[j]))
@@ -173,7 +189,7 @@ def locate(im, previous=None):
                 )
             )
         coarse = np.concatenate(poses)
-        sc = fit(ids, i, coarse)
+        sc = fit(ids, i, coarse, hidden=hidden)
         if sc.max() < 0.78:
             # 缩放或平移后重定位。先抽样少数格子筛选，再精查得分最高的位置。
             for unit in (19.2, 24, 30, 36, 42, 48, 54, 60, 66, 72, 78):
@@ -182,10 +198,10 @@ def locate(im, previous=None):
                     np.arange(112, 610, unit * 0.4),
                     [unit],
                 )
-                s = fit(ids, i, p, True)
+                s = fit(ids, i, p, True, hidden=hidden)
                 poses.append(p[s.argsort()[-3:]])
             coarse = np.concatenate(poses)
-            sc = fit(ids, i, coarse)
+            sc = fit(ids, i, coarse, hidden=hidden)
         for j in sc.argsort()[-3:]:
             x, y, u = coarse[j]
             local = grid(
@@ -193,7 +209,7 @@ def locate(im, previous=None):
                 y + np.arange(-6, 7, 3),
                 u + np.arange(-2.4, 2.41, 0.4),
             )
-            score = fit(ids, i, local)
+            score = fit(ids, i, local, hidden=hidden)
             # 多个中心都命中同一色块时，优先保留原中心，避免标记左右抖动。
             distance = np.linalg.norm(local[:, :2] - coarse[j, :2], axis=1)
             a = int((score - distance * 0.001 - abs(local[:, 2] - u) * 0.0003).argmax())
@@ -210,6 +226,7 @@ class Tracker:
         self.follow = follow
         self.done = set(done)
         self.file = Path(file) if file else None
+        self.counts = None
         self.stamp = None
         self.fog = None
         self.previous = None
@@ -219,7 +236,9 @@ class Tracker:
 
     def update_route(self):
         self.order = list(route(self.done))
-        self.recommended = next_mastery(self.done, self.fog)
+        self.by_board = {}
+        self.advice = recommend_mastery(self.done, self.fog, self.counts)
+        self.recommended = self.advice.key
 
     def refresh(self):
         if self.file:
@@ -227,6 +246,11 @@ class Tracker:
                 stamp = self.file.stat().st_mtime_ns
                 if stamp != self.stamp:
                     self.done, self.fog = read_progress(self.file), read_fog(self.file)
+                    self.previous = self.last = None
+                    try:
+                        self.counts = read_stock(self.file).counts
+                    except (OSError, ValueError):
+                        self.counts = None
                     self.stamp = stamp
                     self.update_route()
             except (ValueError, OSError):
@@ -240,14 +264,13 @@ class Tracker:
                 return Frame("粒子库存", bounds, scene="粒子")
             if matches(im, "配方") or matches(im, "大卡片"):
                 key = self.recommended if self.follow else self.key
-                if self.follow and key and (issue := exploration_issue(key, self.fog)):
-                    return Frame(title(key) + "，" + issue, bounds, scene="配方")
                 return Frame(
                     "建议挑战   " + title(key)
                     if key
-                    else "精通已完成，可以任选配方练习",
+                    else self.advice.reason + "，" + self.advice.action,
                     bounds,
                     scene="配方",
+                    key="" if self.follow else (key or ""),
                 )
             if is_loadout(im):
                 v = analyze(source if source is not None else im, im)
@@ -280,7 +303,7 @@ class Tracker:
         ):
             pose = self.previous
         else:
-            pose = locate(im, self.previous)
+            pose = locate(im, self.previous, self.fog)
             self.last = sample
         if not pose:
             self.previous = None
@@ -289,7 +312,14 @@ class Tracker:
         i = pose.board
         k = self.key
         if self.follow:
+            if i not in self.by_board:
+                self.by_board[i] = recommend_mastery(
+                    self.done, self.fog, self.counts, i
+                )
+            local = self.by_board[i].key
             pending = [a for a in self.order if index(a) == i]
+            if local and index(local) == i:
+                pending = [local]
             k = (
                 pending[0]
                 if pending
@@ -312,16 +342,16 @@ class Tracker:
                 "锁定的工坊草稿为空。请先在工坊放置粒子，或切回精通参考摆法。", bounds
             )
         tag = "已完成 · 练习" if k in self.done else "精通引导"
-        if (
-            self.follow
-            and k not in self.done
-            and (issue := exploration_issue(k, self.fog))
-        ):
-            return Frame(title(k) + "，" + issue, bounds)
-        if self.follow and self.recommended and not skills_ready(k, self.done):
-            return Frame(
-                title(k) + "  前置不足，建议先做  " + title(self.recommended), bounds
-            )
+        if self.follow and k not in self.done and self.fog is not None:
+            from .model import cells
+
+            if i not in self.fog:
+                return Frame(title(k) + "，暂时读不到探索进度", bounds)
+            missing = {p for m in plan for p in cells(m)} & self.fog[i]
+            if missing:
+                return Frame(title(k) + f"，还需探索 {len(missing)} 个落子格", bounds)
+        if self.follow and k not in self.done and not skills_ready(k, self.done):
+            return Frame(title(k) + "  还缺前置技能", bounds)
         card = None
         if self.portrait != i:
             # 用同一帧原始像素显示卡面，识别仍使用统一分辨率。

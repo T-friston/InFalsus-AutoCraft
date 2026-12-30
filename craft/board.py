@@ -457,13 +457,13 @@ class Guide(QWidget):
 
         self.key = ""
         self.bounds = ()
-        self.markers = True
+        self.markers = False
 
     def begin(self, stop):
         self.stop = stop
         self.key = ""
         self.bounds = ()
-        self.markers = True
+        self.markers = False
         self.full = False
         self.step = 0
         self.timer.start(40)
@@ -478,6 +478,7 @@ class Guide(QWidget):
             return
         if frame.pose:
             if frame.key != self.key:
+                self.markers = self.full = False
                 self.step = 0
                 self.key = frame.key
             self.origin = (frame.pose.x, frame.pose.y)

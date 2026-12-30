@@ -109,6 +109,18 @@ class WorkshopTests(unittest.TestCase):
             player.click(1170, 520)
         player.u.mouse_event.assert_not_called()
 
+    def test_repeat_picker_unchanged_only(self):
+        from craft.desktop import same_picker
+
+        before = Image.new("RGB", (1280, 720))
+        before.paste("white", (26, 557, 50, 565))
+        self.assertTrue(same_picker(before, before.copy(), 0, False))
+        for box in ((118, 660, 160, 695), (182, 331, 210, 350), (620, 342, 633, 364)):
+            after = before.copy()
+            after.paste("white", box)
+            self.assertFalse(same_picker(before, after, 0, False))
+        self.assertFalse(same_picker(before, after, 3, False))
+
     def test_repick_guard(self):
         before = Image.new("RGB", (1280, 720))
         after = before.copy()
@@ -135,7 +147,7 @@ class WorkshopTests(unittest.TestCase):
 
         with patch("craft.desktop.page", side_effect=current_page):
             player.choose(6, "g1", False, False)
-        player.click.assert_called_once_with(555, 682, 0.35)
+        player.click.assert_called_once_with(555, 682, 0.18)
 
     def test_picker_retries_only_if_unchanged(self):
         im = Image.new("RGB", (1280, 720))

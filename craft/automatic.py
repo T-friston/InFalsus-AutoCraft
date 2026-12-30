@@ -273,7 +273,7 @@ class QueuePlayer(Player):
             self.guard()
             self.u.mouse_event(0x800, 0, 0, -120, 0)
             self.wait(0.09)
-        self.move(930, 120)
+        self.move(860, 30)
         self.wait(0.42)
 
     def leave_board(self):
@@ -301,6 +301,13 @@ class QueuePlayer(Player):
         diff = ImageChops.difference(im.crop(box), new.crop(box))
         return new if ImageStat.Stat(diff).mean[0] >= 4 else None
 
+    def verify_open(self, i):
+        im = self.capture()
+        if board_score(im, i, (640, 360), self.hidden) < 0.83:
+            return False
+        check_board(im, i, (640, 360), self.hidden)
+        return True
+
     def _try_recipe(self, i, row, x):
         self.action("配方", x, 618, 0.48)
         _, im = self.until("配方")
@@ -308,11 +315,9 @@ class QueuePlayer(Player):
             return False
         self.open_board()
         self.zoom_out()
-        im = self.capture()
-        if board_score(im, i, (640, 360), self.hidden) < 0.83:
+        if not self.verify_open(i):
             self.leave_board()
             return False
-        check_board(im, i, (640, 360), self.hidden)
         self.cache[i] = (row, x)
         return True
 
@@ -394,14 +399,14 @@ class QueuePlayer(Player):
         self._press(1171, 522, 1.6)
         self.confirm_card()
 
-    def confirm_card(self):
+    def advance_help(self, screen):
         for n in range(4):
             im = self.capture()
             if not trait_help(im):
-                break
-            if not title_matches(im, "最终确认"):
-                raise InterruptedError("无法确认特性教学页面")
-            self.log("特性槽教学，翻到下一页")
+                return
+            if not title_matches(im, screen):
+                raise InterruptedError("无法确认教学页面")
+            self.log(f"制卡教学，翻过第 {n + 1} 页")
             self.guard()
             self.u.keybd_event(0x20, 0x39, 8, 0)
             try:
@@ -409,6 +414,11 @@ class QueuePlayer(Player):
             finally:
                 self.u.keybd_event(0x20, 0x39, 10, 0)
             self.wait(1.85)
+        if trait_help(self.capture()):
+            raise InterruptedError("教学尚未结束，请查看游戏")
+
+    def confirm_card(self):
+        self.advance_help("最终确认")
         self.until("最终确认")
         self.action("最终确认", 1145, 657, 0.65)
         state, _ = self.until("空技能槽", "已获得")

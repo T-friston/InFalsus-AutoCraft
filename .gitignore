@@ -10,6 +10,9 @@ dist/
 *.exe
 *.png
 !docs/preview.png
+!docs/suggest.png
+!docs/goal.png
+!docs/hint.png
 *.zip
 *.local.*
 .env*

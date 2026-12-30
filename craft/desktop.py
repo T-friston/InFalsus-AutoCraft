@@ -66,6 +66,13 @@ def changed(before, after, box):
     )
 
 
+def placed(before, after, x, y):
+    # 悬浮的粒子也会让棋盘变亮。只有左侧已用数量同时改变才算真正放下。
+    return changed(before, after, (176, 332, 192, 341)) and changed(
+        before, after, (x - 10, y - 10, x + 10, y + 10)
+    )
+
+
 def can_repick(before, after, j, key):
     # 选择栏已收起，且已使用数量、效能文字和整个可见棋盘都未变化才可重取。
     return (
@@ -74,6 +81,34 @@ def can_repick(before, after, j, key):
         and not changed(before, after, (165, 326, 216, 365))
         and not changed(before, after, (237, 48, 1070, 548))
     )
+
+
+def same_picker(before, after, j, high):
+    # 连续使用同一种豆子时，漏点后选择栏可能仍展开。核对选中的位置、
+    # 已用数量、效能和目标以外的棋盘。已有落子绝不能再点第二次。
+    x = 135 + j * 70
+    slot = picker(before, x, high)
+    return (
+        slot is not None
+        and picker(after, x, high) == slot
+        and not changed(before, after, (x - 28, 656, x + 28, 709))
+        and not changed(before, after, (165, 326, 216, 365))
+        and not changed(before, after, (237, 48, 1070, 548))
+    )
+
+
+def viewport(x, y, width, height):
+    """游戏始终按 16:9 居中，窗口超宽时两侧为黑边。"""
+    if width < 1280 or height < 720:
+        raise ValueError("游戏画面至少需要 1280 × 720")
+    w = min(width, round(height * 16 / 9))
+    h = min(height, round(width * 9 / 16))
+    left, top = x + (width - w) // 2, y + (height - h) // 2
+    return left, top, left + w, top + h
+
+
+class PlacementMiss(InterruptedError):
+    """确实发出了摆放操作，但落点没有变化。"""
 
 
 class Player:
@@ -100,9 +135,7 @@ class Player:
             self.h, ct.byref(p)
         ):
             raise InterruptedError("无法读取游戏窗口")
-        if r.right < 1280 or r.bottom < 720 or abs(r.right / r.bottom - 16 / 9) > 0.005:
-            raise ValueError("请使用 16:9，至少 1280 × 720")
-        return p.x, p.y, p.x + r.right, p.y + r.bottom
+        return viewport(p.x, p.y, r.right, r.bottom)
 
     def guard(self):
         if self.rect() != self.bounds:
@@ -129,7 +162,7 @@ class Player:
         if not (vx <= p.x < vx + vw and vy <= p.y < vy + vh):
             raise InterruptedError("游戏窗口不在可见屏幕内")
         # 游戏的虚拟指针偶尔会漏掉第一次大幅移动。用两次微移刷新悬停。
-        for offset, delay in ((0, 0.018), (1, 0.018), (0, 0.042)):
+        for offset, delay in ((0, 0.012), (1, 0.012), (0, 0.024)):
             self.u.mouse_event(
                 0xC001,
                 round((p.x + offset - vx + 0.5) * 65536 / vw),
@@ -159,7 +192,7 @@ class Player:
         self.guard()
         self.u.mouse_event(2, 0, 0, 0, 0)
         try:
-            self.wait(0.085)
+            self.wait(0.05)
         finally:
             self.u.mouse_event(4, 0, 0, 0, 0)
         self.wait(t)
@@ -208,14 +241,34 @@ class Player:
         check_board(im, i, center, self.hidden)
         return center
 
+    def find_piece(self, key, current, original_page):
+        # 用掉最后一颗后该品种从工具栏消失，后续每种都可能提前一格，
+        # 甚至从下一页挪到本页。只在翻页前和已知页范围内找唯一匹配。
+        while current <= original_page:
+            row = page(self.capture())
+            if row.count(key) == 1:
+                return current, row.index(key)
+            if current == original_page or key in row:
+                break
+            self.click(1228, 682, 0.54)
+            current += 1
+        self.move(990, 135)
+        self.wait(0.35)
+        row = page(self.capture())
+        if row.count(key) != 1:
+            raise InterruptedError("粒子栏变化，无法定位 " + key)
+        return current, row.index(key)
+
     def choose(self, j, key, high, repeat):
         xx = 135 + j * 70
         if not repeat:
             # 悬停会让蓝色高亮盖住绿色小粒子。先移到工具栏上方，核对后再点击。
             self.move(xx, 578)
             if page(self.capture())[j] != key:
-                raise InterruptedError("粒子栏变化，停止摆放")
-            self.click(xx, 682, 0.35)
+                self.wait(0.35)
+                if page(self.capture())[j] != key:
+                    raise InterruptedError("粒子栏变化，停止摆放")
+            self.click(xx, 682, 0.18)
         for attempt in range(2):
             im = self.capture()
             pick = picker(im, xx, high)
@@ -239,8 +292,19 @@ class Player:
     def run(self, i, plan, center, high=False, inspect=False):
         targets(i, plan, center)
         center = self.align(i, center)
+        self.place(i, plan, center, high, inspect)
+
+    def place(self, i, plan, center, high=False, inspect=False):
         moves = targets(i, plan, center)
         im = self.capture()
+        # 探索后游戏保留了上一次翻到的页码，左箭头在第一页变暗。
+        for _ in range(3):
+            if max(im.crop((42, 667, 61, 697)).convert("L").get_flattened_data()) < 145:
+                break
+            self.click(50, 682, 0.55)
+            self.move(990, 135)
+            self.wait(0.13)
+            im = self.capture()
         pages = [page(im)]
         if not any(pages[0]):
             raise ValueError("无法识别粒子栏")
@@ -254,31 +318,48 @@ class Player:
             pages.append(cur)
         for j in range(len(pages) - 1):
             self.click(50, 682, 0.52)
+        if {k for k, _, _ in moves} - {k for row in pages for k in row}:
+            # 切换探索/制成时残留的选中高亮会暂时遮住一种豆子。翻回后再核实一次。
+            self.move(990, 135)
+            self.wait(0.25)
+            first = page(self.capture())
+            if all(a is None or a == b for a, b in zip(pages[0], first)):
+                pages[0] = first
         order = arrange(moves, pages)
         if inspect:
             self.log("棋盘和粒子种类匹配，未摆放。")
             return
         current = 0
         prev = None
-        for step, ((pg, j), _, key, x, y) in enumerate(order, 1):
-            while current < pg:
-                self.click(1228, 682, 0.54)
-                current += 1
-                prev = None
+        for step, ((pg, _), _, key, x, y) in enumerate(order, 1):
+            repeat = prev == key
+            if not repeat:
+                current, j = self.find_piece(key, current, pg)
             for attempt in range(2):
-                im, pick = self.choose(j, key, high, prev == j and not attempt)
-                self.click(pick, 597, 0.32)
+                if repeat:
+                    self.wait(0.11)
+                im, pick = self.choose(j, key, high, repeat)
+                if repeat:
+                    # 从右上角回到左下方时先悬停，避免游戏虚拟指针仍在移动。
+                    self.move(pick, 589)
+                    self.wait(0.055)
+                self.click(pick, 597, 0.20 if repeat else 0.145)
                 for f in (0.4, 0.8):
                     self.move(pick + (x - pick) * f, 597 + (y - 597) * f)
-                self.click(x, y, 0.28)
+                self.click(x, y, 0.12)
                 self.move(990, 135)
-                self.wait(0.16)
+                self.wait(0.07)
                 after = self.capture()
-                if changed(im, after, (x - 10, y - 10, x + 10, y + 10)):
+                if placed(im, after, x, y):
                     break
-                if attempt or not can_repick(im, after, j, key):
-                    raise InterruptedError("未检测到落子，已停止")
+                self.wait(0.34)
+                after = self.capture()
+                if placed(im, after, x, y):
+                    break
+                repeat = repeat and same_picker(im, after, j, high)
+                if attempt or not (repeat or can_repick(im, after, j, key)):
+                    raise PlacementMiss("未检测到落子，已停止")
                 self.log("棋盘及已用数量未变化，重新取粒子一次 " + key)
-            prev = j
+            prev = key
             self.log(f"{step}/{len(order)}  {key}")
         self.log("摆放结束")

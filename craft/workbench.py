@@ -46,13 +46,13 @@ from .automatic import (
     available_tasks,
     exploration_issue,
     matches,
-    next_mastery,
 )
 from .binview import inventory_page
 from .board import INK, Board, Guide, symbol, tile_icon
 from .cleaner import Cleaner
-from .desktop import targets
+from .desktop import targets, viewport
 from .encounter import analyze, battle_lines
+from .exploration import Explorer, schedule
 from .model import (
     BOARDS,
     COLORS,
@@ -80,9 +80,11 @@ from .model import (
 )
 from .panels import Metrics, Portrait
 from .planning import battle, cleanup, materials
+from .recommend import recommend as recommend_mastery
 from .stock import pick_stacks, read_stock
 from .tracking import Frame, Tracker, locate, watch
 
+# 只列实际执行制成并核对过进度的项。新增配方不会自动标为已验证。
 VERIFIED = frozenset(
     [
         "0.2",
@@ -93,8 +95,10 @@ VERIFIED = frozenset(
         "2.3",
         "3.1",
         "3.2",
+        "3.3",
         "4.3",
         "5.1",
+        "6.1",
         "7.1",
         "7.2",
         "8.1",
@@ -106,8 +110,65 @@ VERIFIED = frozenset(
         "10.1",
         "10.2",
         "10.3",
+        "11.1",
+        "11.2",
+        "11.3",
+        "12.1",
+        "13.1",
+        "13.2",
+        "14.1",
+        "14.2",
+        "15.1",
+        "15.2",
+        "16.1",
+        "16.2",
+        "17.1",
+        "17.2",
         "18.1",
+        "18.2",
+        "19.1",
+        "19.2",
+        "20.1",
+        "20.2",
+        "21.1",
+        "21.2",
+        "22.1",
+        "22.2",
+        "23.1",
+        "23.2",
+        "24.1",
+        "24.2",
+        "25.1",
+        "25.2",
         "26.1",
+        "26.2",
+        "27.1",
+        "27.2",
+        "28.1",
+        "29.1",
+        "30.1",
+        "30.2",
+        "31.1",
+        "32.1",
+        "33.1",
+        "33.2",
+        "34.1",
+        "34.2",
+        "35.1",
+        "35.2",
+        "36.1",
+        "36.2",
+        "37.1",
+        "37.2",
+        "38.1",
+        "38.2",
+        "38.3",
+        "39.1",
+        "39.2",
+        "39.3",
+        "40.1",
+        "40.2",
+        "41.1",
     ]
 )
 
@@ -443,8 +504,30 @@ class Studio(QMainWindow):
             "UnityWndClass", "In Falsus"
         )
         self.connection.setText("●  游戏已启动" if ok else "○  游戏未启动")
+        if self.busy and self.mode in ("队列", "探索", "探索精通") and self.file:
+            self.refresh_running()
         if self.live and self.hud_enabled and not self.busy and not self.closing:
             self.start_hud()
+
+    def refresh_running(self):
+        # 自动任务时小窗暂停，主窗口仍按游戏实际写入的进度更新。
+        try:
+            stamp = (str(self.file), Path(self.file).stat().st_mtime_ns)
+            if stamp == self.stock_stamp:
+                return
+            done = read_progress(self.file)
+            if self.done - done:
+                return
+            self.done = done
+            self.sync_stock()
+            if self.mode == "探索":
+                self.chosen = {k for k in self.chosen if (self.fog or {}).get(index(k))}
+            else:
+                self.chosen -= done
+            self.rebuild()
+            self.render()
+        except (OSError, ValueError):
+            return
 
     def page(self):
         w = QWidget()
@@ -516,11 +599,16 @@ class Studio(QMainWindow):
         self.runmode = combo(
             left,
             [
-                "全自动精通  ·  勾选队列",
+                "一条龙 · 自动探索和精通",
                 "自动摆放  ·  当前参考方案",
                 "仅检查  ·  当前参考方案",
+                "只做精通  ·  跳过待探索",
+                "只做探索  ·  不制卡",
+                "按勾选 · 自动探索和精通",
             ],
         )
+        self.fill_map = widget(left, QCheckBox("精通完成后补齐剩余探索"))
+        self.fill_map.setChecked(True)
         self.runbutton = button(left, "开始任务", self.run_queue, "start", "play")
         center = panel(l, 38)
         r = row(center)
@@ -551,11 +639,17 @@ class Studio(QMainWindow):
         button(right, "自动清理豆子", self.open_cleanup)
 
     def mode_changed(self):
+        if hasattr(self, "count"):
+            self.counts()
+        self.fill_map.setVisible(self.runmode.currentIndex() == 0)
         self.instruction.setText(
             [
-                "勾选左侧精通，点「开始任务」后切回游戏的「配方」列表。助手按顺序选卡、摆豆并制成。每张卡都会消耗豆子并占用卡位。",
+                "一条龙会处理所有未完成的精通，无需勾选。缺格子先探索，够用就制卡。只想做几张时选「按勾选」。",
                 "在游戏里打开这张卡的空棋盘，缩到最小。助手摆完就停，最后由你点「制成」。",
                 "打开这张卡的空棋盘并缩到最小。助手会移动棋盘、翻页核对豆子，检查结果见右侧日志。",
+                "只做现在能完成的精通，未探索的区域会跳过。",
+                "勾选同一张卡的任一项即可。包括已精通的卡，尽量探索剩余区域。消耗豆子，不制卡。",
+                "只做勾选的精通。自动探索所需格子，再制卡领取奖励。",
             ][self.runmode.currentIndex()]
         )
 
@@ -590,17 +684,27 @@ class Studio(QMainWindow):
             for j in range(self.list.count())
             if not self.list.item(j).isHidden()
         }
+        if self.runmode.currentIndex() == 4:
+            visible = {k for k in visible if (self.fog or {}).get(index(k))}
+        else:
+            visible -= self.done
         if v == 1:
-            self.chosen |= visible - self.done
+            self.chosen |= visible
         elif v == 2:
-            self.chosen ^= visible - self.done
+            self.chosen ^= visible
         else:
             self.chosen.clear()
         self.rebuild()
 
     def counts(self):
+        detail = f"已勾选   {len(self.chosen)}"
+        if self.runmode.currentIndex() == 0:
+            detail = "一条龙"
+            if self.fog is not None:
+                complete = sum(not h for h in self.fog.values())
+                detail = f"完全探索   {complete} / {len(BOARDS)}"
         self.count.setText(
-            f"精通   {len(self.done)} / 85      ·      已勾选   {len(self.chosen)}"
+            f"精通   {len(self.done)} / {len(TASKS)}      ·      {detail}"
         )
 
     def rebuild(self, *args):
@@ -641,10 +745,24 @@ class Studio(QMainWindow):
         self.list.blockSignals(False)
         self.counts()
 
+    def update_suggestion(self):
+        tip = self.priority()
+        suggestion = "推荐先做    " + title(tip.key) if tip.key else tip.reason
+        self.suggested.setText(
+            suggestion + ("\n" + tip.reason + "，" + tip.action if tip.key else "")
+        )
+        self.nextlabel.setText(suggestion)
+
+    def priority(self):
+        stock = self.guide.panel.stock
+        return recommend_mastery(self.done, self.fog, stock.counts if stock else None)
+
     def recommend(self):
-        key = next_mastery(self.done, self.fog)
+        tip = self.priority()
+        key = tip.key
         if not key:
-            return self.log("已完成全部精通。")
+            return self.log(tip.reason)
+        self.log(f"{title(key)}  {tip.reason}，{tip.action}")
         self.search.clear()
         self.filter.setCurrentIndex(0)
         self.select(key)
@@ -664,14 +782,15 @@ class Studio(QMainWindow):
         if not path:
             return False
         try:
-            self.done = read_progress(path)
+            self.done, self.fog = read_progress(path), read_fog(path)
         except (ValueError, OSError) as exc:
             self.log(str(exc))
             return False
         self.file = path
         self.sync_stock(True)
         self.full.setChecked(False)
-        self.chosen -= self.done
+        if self.runmode.currentIndex() != 4:
+            self.chosen -= self.done
         self.rebuild()
         self.render()
         self.log(f"只读导入成功，已完成 {len(self.done)} 项精通。")
@@ -1010,7 +1129,11 @@ class Studio(QMainWindow):
             f"{name}差 {diff} 级" for name, diff in zip(TAGS, gaps) if diff > 0
         )
         if needs_infusion(self.key, self.done):
-            missing = "先完成灌输解锁颜色"
+            missing = (
+                "先完成「英雄」第 3 项，解锁其他颜色的 7、8 号豆子"
+                if self.key == "41.1"
+                else "先完成灌输解锁颜色"
+            )
         self.need.setText(
             f"参考摆法用 {n[0]} 颗豆子。"
             + (
@@ -1036,12 +1159,7 @@ class Studio(QMainWindow):
                 else exploration_issue(self.key, self.fog) or "预计可挑战"
             )
         )
-        k = next_mastery(self.done, self.fog)
-        suggestion = "推荐下一项    " + title(k) if k else "全部精通已完成"
-        if k and exploration_issue(k, self.fog):
-            suggestion = "先探索    " + BOARDS[index(k)]["name"]
-        self.suggested.setText(suggestion)
-        self.nextlabel.setText(suggestion)
+        self.update_suggestion()
         self.counts()
         self.board.load(self.i, self.plan)
         self.hudboard.load(self.i, self.active_plan())
@@ -1201,7 +1319,7 @@ class Studio(QMainWindow):
         button(help_row, "自动清理豆子", self.open_cleanup)
         label(
             help_layout,
-            "跟随　切换游戏页面时，自动切换提示。\n拼豆　在「配方」点「制成」，按白点逐颗放。\n库存　查缺料和掉落。到「粒子」页可自动清理。\n战前　选曲看回想掉落，配卡看胜负预测。",
+            "跟随　切换游戏页面时，自动切换提示。\n拼豆　先看推荐和原因。进棋盘后点「提示一颗」看落点。\n库存　查缺料和掉落。到「粒子」页可自动清理。\n战前　选曲看回想掉落，配卡看胜负预测。",
             "muted",
             True,
         )
@@ -1226,16 +1344,17 @@ class Studio(QMainWindow):
 
         try:
             with Image.open(file) as im:
-                if (
-                    im.width * im.height > 35_000_000
-                    or abs(im.width / im.height - 16 / 9) > 0.02
-                ):
+                if im.width * im.height > 35_000_000:
                     raise ValueError
+                if abs(im.width / im.height - 16 / 9) > 0.02:
+                    im = im.crop(viewport(0, 0, *im.size))
                 v = analyze(im.convert("RGB"))
             if v is None:
                 raise ValueError
         except (OSError, ValueError, Image.DecompressionBombError):
-            self.live_result.setText("没有读全四项总攻防。请选择完整的 16∶9 配卡截图。")
+            self.live_result.setText(
+                "没有读全四项总攻防。请用能看清上下两排总数的完整配卡截图。"
+            )
             self.last_reading = None
             self.baseline.clear()
             for field in self.fields:
@@ -1453,18 +1572,50 @@ class Studio(QMainWindow):
     def run_queue(self):
         if self.busy:
             return self.cancel()
-        if self.runmode.currentIndex():
+        if self.runmode.currentIndex() in (1, 2):
             return self.run_one(
                 "检查" if self.runmode.currentIndex() == 2 else "摆放", True
             )
-        if not self.chosen:
-            return self.log("请勾选要执行的精通。")
+        all_tasks = self.runmode.currentIndex() == 0
+        if not all_tasks and not self.chosen:
+            return self.log("请勾选需要运行的项目。")
         if not self.read():
             return
-        keys = [k for k in self.order if k in self.chosen and k not in self.done]
-        if not keys:
-            return self.log("勾选的精通已经全部完成。")
-        keys, deferred = available_tasks(keys, self.done, self.fog)
+        mode = {0: "探索精通", 3: "队列", 4: "探索", 5: "探索精通"}[
+            self.runmode.currentIndex()
+        ]
+        keys = [
+            k
+            for k in self.order
+            if (all_tasks or k in self.chosen)
+            and (mode == "探索" or k not in self.done)
+        ]
+        if self.fog is None:
+            return self.log("未读到探索进度，请重新读取存档。")
+        finish_map = all_tasks and self.fill_map.isChecked() and any(self.fog.values())
+        if not keys and mode != "探索" and not finish_map:
+            if (
+                all_tasks
+                and len(self.fog) == len(BOARDS)
+                and not any(self.fog.values())
+            ):
+                return self.log("精通和探索已全部完成。")
+            return self.log(
+                "精通已全部完成。" if all_tasks else "勾选的精通已经全部完成。"
+            )
+        if mode == "探索":
+            keys = [
+                f"{i}.1"
+                for i in dict.fromkeys(index(k) for k in keys)
+                if self.fog.get(i)
+            ]
+            deferred = {}
+            if not keys:
+                return self.log("勾选的配方没有可探索区域。")
+        elif mode == "探索精通":
+            keys, deferred = schedule(keys, self.done, self.fog)
+        else:
+            keys, deferred = available_tasks(keys, self.done, self.fog)
         info = ""
         if deferred:
             first = next(iter(deferred))
@@ -1472,15 +1623,36 @@ class Studio(QMainWindow):
             if not keys:
                 return self.log(info)
             self.log(info)
+        cards = 0 if mode == "探索" else len(keys)
+        if mode != "队列":
+            count = (
+                sum(bool(h) for h in self.fog.values())
+                if finish_map
+                else len({index(k) for k in keys if self.fog.get(index(k))})
+            )
+            info += (
+                f"最多探索 {count} 张配方。探索另外消耗豆子，每轮先预留剩余精通用料。"
+            )
+        summary = (
+            "只探索，不制卡。"
+            if mode == "探索"
+            else f"最多制作 {cards} 张卡，每张占一个卡位。"
+        )
+        if all_tasks:
+            summary = "一条龙将处理所有未完成的精通。" + summary
+            if finish_map and not cards:
+                summary = "精通已全部完成，这次只补探索，不制卡。"
+            elif finish_map:
+                info += "全部精通完成后继续探索剩余格子。"
         answer = QMessageBox.question(
             self,
-            "启动全自动精通",
-            f"本次最多制作 {len(keys)} 张卡。{info}\n使用最低效能的豆子，每张占一个卡位。不会删卡或安装可选技能。\n\n请在 60 秒内切回游戏的「配方」列表，清除筛选，粒子按色彩升序排列。切出游戏或按 Esc 可停止。\n\n确定开始？",
+            "启动自动任务",
+            f"{summary}{info}\n优先用效能最低的豆子。不会删卡或安装可选技能。\n\n请在 60 秒内切回游戏的「配方」列表，清除筛选，粒子按色彩升序排列。切出游戏或按 Esc 可停止。\n\n确定开始？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self.launch("队列", keys=keys, file=self.file)
+            self.launch(mode, keys=keys, file=self.file, finish_map=finish_map)
 
     def run_one(self, mode, reference=False):
         if self.busy:
@@ -1641,7 +1813,9 @@ class Studio(QMainWindow):
             return
         self.launch("小窗摆放", plan=plan, request=frame)
 
-    def launch(self, mode, keys=None, file=None, plan=None, request=None):
+    def launch(
+        self, mode, keys=None, file=None, plan=None, request=None, finish_map=False
+    ):
         if self.busy:
             return
         if os.name != "nt":
@@ -1666,6 +1840,7 @@ class Studio(QMainWindow):
         self.list.setDragEnabled(False)
         self.list.setEnabled(False)
         self.runmode.setEnabled(False)
+        self.fill_map.setEnabled(False)
         for w in (self.source, self.follow, self.hudselect):
             w.setEnabled(False)
         i, key, high = (
@@ -1674,6 +1849,7 @@ class Studio(QMainWindow):
             self.high.isChecked() and self.stack.currentIndex() == 2,
         )
 
+        fog = self.fog
         if request is not None:
             high = False
             self.guide.begin(self.stop)
@@ -1690,7 +1866,8 @@ class Studio(QMainWindow):
                     )
                     return
                 if request is not None:
-                    player = QueuePlayer(self.stop, self.message.emit)
+                    player = Explorer(self.stop, self.message.emit)
+                    player.hidden = (fog or {}).get(i, frozenset())
                     for _ in range(2):
                         player.wait(0.22)
                         im = player.capture()
@@ -1698,7 +1875,7 @@ class Studio(QMainWindow):
                             raise InterruptedError(
                                 "画面变了，已停止。请重新打开制成页。"
                             )
-                        current = locate(im)
+                        current = locate(im, fog=fog)
                         if (
                             not current
                             or current.board != i
@@ -1728,13 +1905,21 @@ class Studio(QMainWindow):
                             else "未等到游戏目标界面，请检查配方页或制成面板"
                         )
                     try:
-                        player = (Cleaner if mode == "自动清理" else QueuePlayer)(
-                            self.stop, self.message.emit
-                        )
+                        player = (
+                            Cleaner
+                            if mode == "自动清理"
+                            else Explorer
+                            if mode in ("探索", "探索精通")
+                            else QueuePlayer
+                        )(self.stop, self.message.emit)
                         im = player.capture()
+                        from .reveal_ui import is_exploring, is_result
+
                         expected = (
-                            ("配方", "大卡片")
-                            if mode in ("队列", "制成")
+                            ("配方", "大卡片", "棋盘")
+                            if mode in ("探索", "探索精通")
+                            else ("配方", "大卡片")
+                            if mode in ("队列", "制成", "探索", "探索精通")
                             else ("棋盘",)
                         )
                         screen = (
@@ -1742,6 +1927,10 @@ class Studio(QMainWindow):
                             if mode == "自动清理"
                             else next((s for s in expected if matches(im, s)), None)
                         )
+                        if mode in ("探索", "探索精通") and (
+                            is_exploring(im) or is_result(im)
+                        ):
+                            screen = "探索模式"
                         state = (player.h, player.bounds, screen) if screen else None
                     except (OSError, ValueError):
                         state = None
@@ -1751,6 +1940,10 @@ class Studio(QMainWindow):
                 if mode == "自动清理":
                     result = player.execute(
                         file, self.workspace.parent / "backups", *plan, player.bounds
+                    )
+                elif mode in ("探索", "探索精通"):
+                    result = player.execute_with_exploration(
+                        keys, file, mode == "探索", finish_map
                     )
                 elif mode == "队列":
                     player.execute(keys, file)
@@ -1848,6 +2041,7 @@ class Studio(QMainWindow):
             or self.guide.panel.done != self.done
         ):
             self.guide.panel.sync(stock, self.done, self.fog)
+            self.update_suggestion()
 
     def on_frame(self, item):
         stop, frame = item
@@ -1856,7 +2050,10 @@ class Studio(QMainWindow):
         if frame.progress is not None and self.file:
             self.done = set(frame.progress)
             self.full.setChecked(False)
-            self.chosen -= self.done
+            if self.runmode.currentIndex() == 4:
+                self.chosen = {k for k in self.chosen if (self.fog or {}).get(index(k))}
+            else:
+                self.chosen -= self.done
             self.rebuild()
             self.render()
         self.sync_stock()
@@ -1926,13 +2123,18 @@ class Studio(QMainWindow):
         self.list.setEnabled(True)
         self.list.setDragEnabled(True)
         self.runmode.setEnabled(True)
+        self.fill_map.setEnabled(True)
         if self.file:
             try:
                 self.done = read_progress(self.file)
                 self.fog = read_fog(self.file)
+                self.sync_stock(True)
             except (ValueError, OSError) as ex:
                 self.log(str(ex))
-            self.chosen -= self.done
+            if self.runmode.currentIndex() == 4:
+                self.chosen = {k for k in self.chosen if (self.fog or {}).get(index(k))}
+            else:
+                self.chosen -= self.done
             self.rebuild()
             self.render()
 

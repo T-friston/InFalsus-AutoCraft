@@ -9,11 +9,11 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
-from .automatic import exploration_issue, next_mastery
 from .board import tile_icon
 from .encounter import advice, battle_lines, forecast, recommend
-from .model import COLORS, NAMES, SHAPES, TASKS, title
+from .model import COLORS, NAMES, SHAPES, TASKS, describe, index, title
 from .recall import POOLS, drops, gives
+from .recommend import recommend as recommend_mastery
 from .stock import pick_stacks
 
 # 第三章中覆盖该颜色全部三档粒子的单色回想。
@@ -119,7 +119,9 @@ class Companion(QWidget):
         self.stock = None
         self.done = frozenset()
         self.next_key = None
-        self.next_issue = ""
+        self.suggestion = None
+        self.fog = None
+        self.hint_visible = False
         self.last = None
         self.setStyleSheet("""
         QWidget#companion {background:#091722; border:1px solid #457985; border-radius:9px;}
@@ -273,6 +275,9 @@ class Companion(QWidget):
             or self.frame.key != frame.key
             or self.frame.plan != frame.plan
         ):
+            self.hint_visible = False
+            self.guide.markers = self.guide.full = False
+            self.guide.step = 0
             self.detail = ""
             self.near = 0
             self.help_open = False
@@ -391,14 +396,7 @@ class Companion(QWidget):
             elif self.active == "拼豆" or f.scene in ("拼豆", "配方"):
                 self.crafting(box)
             else:
-                self.label(
-                    box, "先探索配方" if self.next_issue else "下一项精通", "fine"
-                )
-                self.label(
-                    box,
-                    title(self.next_key) if self.next_key else "当前没有待办精通",
-                    "headline",
-                )
+                self.priority(box)
                 total = (
                     f"{sum(self.stock.counts.values()):,} 颗"
                     if self.stock
@@ -409,7 +407,7 @@ class Companion(QWidget):
                 )
                 self.label(
                     box,
-                    "打开「配方」看摆法，「粒子」清库存，「装备配置」看胜负预测。",
+                    "进入棋盘后，点「提示一颗」看落点。",
                     "fine",
                 )
             self.page_widget.show()
@@ -435,7 +433,7 @@ class Companion(QWidget):
             items = [
                 (
                     "从哪里开始",
-                    "在游戏「配方」选卡，点「制成」打开棋盘。小窗会显示当前卡的精通摆法。",
+                    "进棋盘先看目标。点「提示一颗」只看一个落点，点「下一步」继续。点「自己拼」收起标记。",
                 ),
                 (
                     "自己拼",
@@ -551,6 +549,34 @@ class Companion(QWidget):
         g.update()
         self.render()
 
+    def priority(self, box):
+        tip = self.suggestion
+        if not tip or not tip.key:
+            self.label(
+                box,
+                "精通已全部完成"
+                if len(self.done) == len(TASKS)
+                else "暂无可推荐的精通",
+                "headline",
+            )
+            if tip and len(self.done) < len(TASKS):
+                self.label(box, tip.reason)
+                self.label(box, tip.action, "fine")
+            return
+        self.label(box, "推荐先做", "fine")
+        self.label(box, title(tip.key), "headline")
+        self.label(box, tip.reason)
+        if tip.action:
+            self.label(box, tip.action, "title" if tip.ready else "fine")
+
+    def hints(self, show):
+        self.hint_visible = show
+        self.detail = ""
+        self.guide.markers = show
+        self.guide.full = False
+        self.guide.update()
+        self.render()
+
     def crafting(self, box):
         f, g = self.frame, self.guide
         if self.notice:
@@ -558,20 +584,11 @@ class Companion(QWidget):
             self.button(box, "知道了", self.clear_notice)
             return
         if not f.plan:
-            if f.scene == "拼豆":
+            if f.scene == "拼豆" and f.text:
                 self.label(box, f.text, "warning")
-            elif f.scene == "配方":
-                self.label(box, f.text, "headline")
-                if "探索" not in f.text:
-                    self.label(box, "选中这张卡，点「制成」看第一颗放哪儿。")
-            elif self.next_key:
-                self.label(
-                    box, "先探索配方" if self.next_issue else "下一张先拼", "fine"
-                )
-                self.label(box, title(self.next_key), "headline")
-                self.label(box, self.next_issue or "去「配方」选这张卡，点「制成」。")
-            else:
-                self.label(box, "精通已完成，可以任选一张练习。", "headline")
+            if f.scene == "配方" and f.key and f.key != self.next_key:
+                self.label(box, "已锁定  " + title(f.key), "title")
+            self.priority(box)
             return
         k = f.plan[g.step][0]
         self.label(
@@ -590,6 +607,34 @@ class Companion(QWidget):
             row = self.row(box)
             self.button(row, "返回", self.show_detail)
             self.button(row, "开始摆放", self.place, "primary")
+            return
+        if not self.hint_visible:
+            self.label(box, "挑战目标", "title")
+            goal = (
+                describe(f.key)
+                .replace("槽", "特性槽")
+                .replace("防", "防御")
+                .replace("攻", "攻击")
+            )
+            self.label(box, "总惩罚为 0" + ("，" + goal if goal else ""))
+            tip = recommend_mastery(
+                self.done,
+                self.fog,
+                self.stock.counts if self.stock else None,
+                index(f.key),
+            )
+            if tip.key == f.key:
+                self.label(box, tip.reason, "fine")
+                if tip.action:
+                    self.label(box, tip.action)
+            elif tip.key:
+                self.label(box, "推荐先做  " + title(tip.key), "headline")
+                self.label(box, tip.reason, "fine")
+            row = self.row(box)
+            self.button(row, "提示一颗", lambda: self.hints(True), "primary")
+            self.button(
+                row, "自动拼完", lambda: self.show_detail("确认摆放")
+            ).setEnabled(self.place_handler is not None)
             return
         row = self.row(box)
         icon = self.label(row, "")
@@ -613,9 +658,7 @@ class Companion(QWidget):
             self.button(row, "下一步", lambda: self.step(1), "primary")
         else:
             self.button(row, "从头看", lambda: self.step(-len(g.plan)), "primary")
-        self.button(row, "自动拼完", lambda: self.show_detail("确认摆放")).setEnabled(
-            self.place_handler is not None
-        )
+        self.button(row, "自己拼", lambda: self.hints(False))
         if self.detail == "提示":
             row = self.row(box)
             self.button(
@@ -1097,7 +1140,8 @@ class Companion(QWidget):
         self.review = self.digits = None
         self.stock = stock
         self.done = frozenset(done)
-        self.next_key = next_mastery(done, fog)
-        self.next_issue = exploration_issue(self.next_key, fog) if self.next_key else ""
+        self.fog = fog
+        self.suggestion = recommend_mastery(done, fog, stock.counts if stock else None)
+        self.next_key = self.suggestion.key
         self.page = 0
         self.last = None

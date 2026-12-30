@@ -86,7 +86,7 @@ def check_board(im, i, center, hidden=()):
     if (
         sum(
             v > 117
-            for v in im.crop((170, 349, 203, 362)).convert("L").get_flattened_data()
+            for v in im.crop((170, 349, 201, 362)).convert("L").get_flattened_data()
         )
         > 2
     ):
