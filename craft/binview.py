@@ -142,37 +142,83 @@ def silhouette(im, i, key):
     )
 
 
-def segments(binary, min_height):
+# 库存数字 0–9 各自的 6×7 平均灰度特征，每格 4 位。保留抗锯齿的
+# 明暗差异，避免 1080p 放大后把 6 右上方的浅色像素当作 8 的笔画。
+_DIGITS = np.array(
+    [
+        [int(v, 16) for v in code]
+        for code in (
+            "7dddd8e9339ef6005ff5005ff6005fea339e7dddd7",
+            "58bdfdaa8afd2128fd0018fd0018fd0018fd0018ed",
+            "8eddd8d933ae4203be027dc56cc720eb5222fedddc",
+            "8edde7da33be4334bd02bdf942229fe9339f9edde9",
+            "001ae4017de505c8d54b64d5cc78e9aaabfb1114d5",
+            "decccada3222dd99727888cc32006fd9339e9dddd8",
+            "6cccc6d9339ae87774fd99cbf8006fd9339d6cccd7",
+            "cdddff2225ea001ad4005e7002cc2005f70006e400",
+            "6dddd6da11adca22ac8fddf8f7007ef7007f9edde9",
+            "7cccc8d9328de6006ebc89cf37878ea9338d6cccc7",
+        )
+    ],
+    dtype=float,
+)
+_DIGITS -= _DIGITS.mean(axis=1, keepdims=True)
+_DIGITS /= np.linalg.norm(_DIGITS, axis=1, keepdims=True)
+
+
+def stock_digit(block):
+    h, w = block.shape
+    if h < 10 or not 0.2 < w / h < 1.1:
+        return None
+    small = Image.fromarray(block).resize((6, 7), Image.Resampling.BILINEAR)
+    gray = np.array(small, dtype=float).ravel()
+    gray -= gray.mean()
+    scores = _DIGITS @ gray / max(np.linalg.norm(gray), 1)
+    second, best = scores.argsort()[-2:]
+    if scores[best] < 0.75 or scores[best] - scores[second] < 0.05:
+        return None
+    return int(best)
+
+
+def segments(area, min_height, threshold=0):
+    binary = area > threshold
     cols = binary.any(axis=0)
     for x, y in np.where(np.diff(np.r_[0, cols, 0]))[0].reshape(-1, 2):
-        part = binary[:, x:y]
-        rows = np.flatnonzero(part.any(axis=1))
+        rows = np.flatnonzero(binary[:, x:y].any(axis=1))
         if len(rows) >= min_height:
-            yield part[rows[0] : rows[-1] + 1]
+            yield area[rows[0] : rows[-1] + 1, x:y]
 
 
 def number(area, kind):
     # 三种字体的对比度不同。忽略数量前的 × 或已选择后的「个」。
     votes = Counter()
-    for t in {
+    thresholds = {
         "value": range(120, 178, 4),
         "count": range(98, 126, 3),
         "checked": range(88, 160, 8),
-    }[kind]:
-        parts = list(segments(area > t, 7 if kind != "checked" else 13))
-        if kind == "count":
-            parts = parts[1:]
+    }[kind]
+    minimum = 1
+    for t in thresholds:
         if kind == "checked":
-            parts = parts[:-1]
+            parts = list(segments(area > t, 13))[:-1]
+        else:
+            parts = list(segments(area, 7, t))
+            # 细笔画的 1 可能在高阈值下消失，不能把 114 误读成 14。
+            if t == thresholds.start:
+                minimum = max(1, len(parts) - int(kind == "count"))
+        if kind == "count":
+            if not parts or max(parts[0].shape) > 13:
+                continue
+            parts = parts[1:]
         if not parts or len(parts) > 4:
             continue
         chars = []
         for p in parts:
             h, w = p.shape
-            if kind == "value" and 1.3 < w / h < 1.8:
+            if kind != "checked" and 1.25 < w / h < 1.85:
                 # 紧排的 74 等两位数会粘连，只有多种分割一致时才采用。
                 pairs = Counter(
-                    (digit(p[:, :j]), digit(p[:, j:]))
+                    (stock_digit(p[:, :j]), stock_digit(p[:, j:]))
                     for j in range(round(w * 0.38), round(w * 0.62) + 1)
                 )
                 valid = [
@@ -181,8 +227,12 @@ def number(area, kind):
                 if len(valid) == 1:
                     chars.extend(valid[0])
                     continue
-            chars.append(digit(p))
-        if None not in chars and (len(chars) == 1 or chars[0] != 0):
+            chars.append(digit(p) if kind == "checked" else stock_digit(p))
+        if (
+            None not in chars
+            and minimum <= len(chars) <= 4
+            and (chars[0] != 0 or (kind == "checked" and len(chars) == 1))
+        ):
             votes[int("".join(map(str, chars)))] += 1
     if not votes:
         return None

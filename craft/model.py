@@ -95,6 +95,9 @@ def evaluate(i, plan):
 
 
 def passes(key, stats):
+    # 游戏还会检查卡牌能否制成，即使精通面板已经全部打勾。
+    if not stats["atk"] or not stats["def"]:
+        return False
     return all(
         stats[tag[:-3]] <= v if tag.endswith("Max") else stats[tag] >= v
         for tag, v in TASKS[key]["goal"].items()
@@ -103,7 +106,7 @@ def passes(key, stats):
 
 def levels(i, done):
     role = BOARDS[i]["role"]
-    values = [[3, 2, 3, 3, 8][role], 0, 0, 0]
+    values = [[3, 2, 3, 3, 8][role], 0, int(role == 4), 0]
     for k in done:
         if k in TASKS and BOARDS[index(k)]["role"] == role:
             for j, t in enumerate(TAGS):
@@ -120,13 +123,38 @@ def needs(key):
     return evaluate(index(key), TASKS[key]["plan"])[1]
 
 
+def needs_infusion(key, done):
+    role = BOARDS[index(key)]["role"]
+    initial = ("rp", "bg", "gy", "yr", "pb")[role]
+    if all(piece[0] in initial for piece, _, _ in TASKS[key]["plan"]):
+        return False
+    return not any(
+        k in TASKS
+        and BOARDS[index(k)]["role"] == role
+        and TASKS[k]["reward"].get("灌输")
+        for k in done
+    )
+
+
+def skills_ready(key, done):
+    return not needs_infusion(key, done) and not any(
+        shortage(needs(key), levels(index(key), done))
+    )
+
+
 def route(done=()):
     seen = set(done)
     pending = [k for k in TASKS if k not in seen]
+    # 先拿各角色的第一次灌输，再做需要多种颜色的高阶摆法。
+    early = {k for k in TASKS if index(k) <= 4 and k != "4.3"}
+    first = {"7.1", "8.1", "9.1", "10.1", "11.1"}
+    pending.sort(key=lambda k: 0 if k in early else 1 if k in first else 2)
     req = {k: needs(k) for k in pending}
     while pending:
         for k in pending:
-            if not any(shortage(req[k], levels(index(k), seen))):
+            if not needs_infusion(k, seen) and not any(
+                shortage(req[k], levels(index(k), seen))
+            ):
                 yield k
                 pending.remove(k)
                 seen.add(k)
@@ -176,8 +204,8 @@ def load_plan(text):
     return i, validate(i, d.get("pieces"))
 
 
-def read_progress(file):
-    """只提取可识别的 V6 配方记录，拒绝多义、截断或异常数据。"""
+def _recipe_blocks(file):
+    """按 V6 配方标识切分记录，缺少的配方不会影响其他编号。"""
     file = Path(file)
     if file.name != "savestate_V6.sav" or file.stat().st_size > 32_000_000:
         raise ValueError("仅支持 V6 存档")
@@ -185,15 +213,59 @@ def read_progress(file):
     codes = {b["code"].encode(): i for i, b in enumerate(BOARDS)}
     pattern = rb"\x11.\xff\xff\xff.\0\0\0(?=[1-4]b?-[1-3]-[ainms])"
     entries = list(re.finditer(pattern, raw, re.DOTALL))
+    for n, m in enumerate(entries):
+        end = entries[n + 1].start() if n + 1 < len(entries) else len(raw)
+        start = m.end() + m[0][5]
+        code = raw[m.end() : start]
+        yield codes.get(code), raw[start:end]
+
+
+def _read_hexes(block, offset, limit):
+    if offset + 4 > len(block):
+        raise ValueError("缺少格子数量")
+    count = struct.unpack_from("<I", block, offset)[0]
+    offset += 4
+    end = offset + 8 * count
+    if count > limit or end > len(block):
+        raise ValueError("格子数量异常")
+    points = frozenset(struct.iter_unpack("<hh4x", block[offset:end]))
+    if len(points) != count:
+        raise ValueError("格子坐标重复")
+    return points, end
+
+
+def read_fog(file) -> dict[int, frozenset[tuple[int, int]]]:
+    """只返回能核实的未探索格。空集合表示已全部探索，缺项表示未知。"""
+    result = {}
+    seen = set()
+    for i, block in _recipe_blocks(file):
+        if i is None:
+            continue
+        if i in seen:
+            result.pop(i, None)
+            continue
+        seen.add(i)
+        board = {(q, r) for q, r, c in BOARDS[i]["map"]}
+        try:
+            # 跳过显示范围坐标。已探索格与未探索格之间另有一个四字节字段。
+            visible = struct.unpack_from("<I", block)[0]
+            safe, end = _read_hexes(block, 4 + visible * 8, len(board))
+            fog, _ = _read_hexes(block, end + 4, len(board))
+        except (struct.error, ValueError):
+            continue
+        if safe.isdisjoint(fog) and safe | fog == board:
+            result[i] = fog
+    return result
+
+
+def read_progress(file):
+    """只提取可识别的 V6 配方记录，拒绝多义、截断或异常数据。"""
     seen = set()
     done = set()
-    for n, m in enumerate(entries):
-        code = raw[m.end() : m.end() + m[0][5]]
-        if code not in codes or code in seen:
+    for i, block in _recipe_blocks(file):
+        if i is None or i in seen:
             raise ValueError("存档配方记录异常")
-        seen.add(code)
-        i = codes[code]
-        block = raw[m.end() : entries[n + 1].start() if n + 1 < len(entries) else None]
+        seen.add(i)
         ids = list(re.finditer(rb"[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}", block))
         if not ids or ids[-1].end() + 24 > len(block):
             raise ValueError("缺少精通记录")

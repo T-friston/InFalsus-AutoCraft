@@ -104,6 +104,7 @@ class TrackingTests(unittest.TestCase):
     def test_progress_changes_after_craft(self, _page, _):
         t = Tracker("0.1", [], True, set(), "sample.sav")
         with (
+            patch("craft.tracking.read_fog", return_value={0: frozenset()}),
             patch.object(
                 type(t.file),
                 "stat",

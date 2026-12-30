@@ -77,6 +77,8 @@ def can_repick(before, after, j, key):
 
 
 class Player:
+    hidden = frozenset()
+
     def __init__(self, stop, log):
         self.stop = stop
         self.log = log
@@ -98,7 +100,7 @@ class Player:
             self.h, ct.byref(p)
         ):
             raise InterruptedError("无法读取游戏窗口")
-        if r.bottom < 720 or abs(r.right / r.bottom - 16 / 9) > 0.005:
+        if r.right < 1280 or r.bottom < 720 or abs(r.right / r.bottom - 16 / 9) > 0.005:
             raise ValueError("请使用 16:9，至少 1280 × 720")
         return p.x, p.y, p.x + r.right, p.y + r.bottom
 
@@ -115,7 +117,8 @@ class Player:
     def move(self, x, y):
         self.guard()
         a, b, c, d = self.bounds
-        p = wt.POINT(round(a + x * (c - a) / 1280), round(b + y * (d - b) / 720))
+        # 先在客户区内取整，避免 1.5 倍缩放时窗口原点的奇偶性让落点偏移一像素。
+        p = wt.POINT(a + round(x * (c - a) / 1280), b + round(y * (d - b) / 720))
         if (
             not (a <= p.x < c and b <= p.y < d)
             or self.u.GetAncestor(self.u.WindowFromPoint(p), 2) != self.h
@@ -183,8 +186,11 @@ class Player:
 
     def align(self, i, center):
         im = self.capture()
-        if board_score(im, i, center) < 0.75 and tuple(center) != (640, 360):
-            check_board(im, i, (640, 360))
+        if board_score(im, i, center, self.hidden) < 0.75 and tuple(center) != (
+            640,
+            360,
+        ):
+            check_board(im, i, (640, 360), self.hidden)
             dx, dy = center[0] - 640, center[1] - 360
             n = max(1, int(max(abs(dx) / 260, abs(dy) / 190)) + 1)
             for j in range(n):
@@ -192,20 +198,21 @@ class Player:
             im = self.capture()
             _, _, center = max(
                 (
-                    board_score(im, i, (center[0] + u, center[1] + v)),
+                    board_score(im, i, (center[0] + u, center[1] + v), self.hidden),
                     -(u * u + v * v),
                     (center[0] + u, center[1] + v),
                 )
                 for u in range(-10, 11, 2)
                 for v in range(-10, 11, 2)
             )
-        check_board(im, i, center)
+        check_board(im, i, center, self.hidden)
         return center
 
     def choose(self, j, key, high, repeat):
         xx = 135 + j * 70
         if not repeat:
-            self.move(xx, 652)
+            # 悬停会让蓝色高亮盖住绿色小粒子。先移到工具栏上方，核对后再点击。
+            self.move(xx, 578)
             if page(self.capture())[j] != key:
                 raise InterruptedError("粒子栏变化，停止摆放")
             self.click(xx, 682, 0.35)
@@ -248,8 +255,8 @@ class Player:
         for j in range(len(pages) - 1):
             self.click(50, 682, 0.52)
         order = arrange(moves, pages)
-        self.log("已识别所需种类，数量请对照材料清单。")
         if inspect:
+            self.log("棋盘和粒子种类匹配，未摆放。")
             return
         current = 0
         prev = None

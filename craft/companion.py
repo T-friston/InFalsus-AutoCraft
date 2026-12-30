@@ -9,9 +9,10 @@ from PySide6.QtCore import QPoint, QRect, QSize, Qt
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
+from .automatic import exploration_issue, next_mastery
 from .board import tile_icon
 from .encounter import advice, battle_lines, forecast, recommend
-from .model import COLORS, NAMES, SHAPES, TASKS, route, title
+from .model import COLORS, NAMES, SHAPES, TASKS, title
 from .recall import POOLS, drops, gives
 from .stock import pick_stacks
 
@@ -118,6 +119,7 @@ class Companion(QWidget):
         self.stock = None
         self.done = frozenset()
         self.next_key = None
+        self.next_issue = ""
         self.last = None
         self.setStyleSheet("""
         QWidget#companion {background:#091722; border:1px solid #457985; border-radius:9px;}
@@ -389,7 +391,9 @@ class Companion(QWidget):
             elif self.active == "拼豆" or f.scene in ("拼豆", "配方"):
                 self.crafting(box)
             else:
-                self.label(box, "下一项精通", "fine")
+                self.label(
+                    box, "先探索配方" if self.next_issue else "下一项精通", "fine"
+                )
                 self.label(
                     box,
                     title(self.next_key) if self.next_key else "当前没有待办精通",
@@ -558,11 +562,14 @@ class Companion(QWidget):
                 self.label(box, f.text, "warning")
             elif f.scene == "配方":
                 self.label(box, f.text, "headline")
-                self.label(box, "选中这张卡，点「制成」看第一颗放哪儿。")
+                if "探索" not in f.text:
+                    self.label(box, "选中这张卡，点「制成」看第一颗放哪儿。")
             elif self.next_key:
-                self.label(box, "下一张先拼", "fine")
+                self.label(
+                    box, "先探索配方" if self.next_issue else "下一张先拼", "fine"
+                )
                 self.label(box, title(self.next_key), "headline")
-                self.label(box, "去「配方」选这张卡，点「制成」。")
+                self.label(box, self.next_issue or "去「配方」选这张卡，点「制成」。")
             else:
                 self.label(box, "精通已完成，可以任选一张练习。", "headline")
             return
@@ -1086,10 +1093,11 @@ class Companion(QWidget):
         self.page = max(0, self.page + delta)
         self.render()
 
-    def sync(self, stock, done):
+    def sync(self, stock, done, fog=None):
         self.review = self.digits = None
         self.stock = stock
         self.done = frozenset(done)
-        self.next_key = next(route(done), None)
+        self.next_key = next_mastery(done, fog)
+        self.next_issue = exploration_issue(self.next_key, fog) if self.next_key else ""
         self.page = 0
         self.last = None

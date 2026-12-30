@@ -25,14 +25,46 @@ def color(rgb, threshold=28):
     return ""
 
 
-def board_score(im, i, center):
-    colors = [(project(q, r, center=center), c) for q, r, c in BOARDS[i]["map"] if c]
-    px = im.load()
-    good = n = 0
-    for (x, y), c in colors:
+@lru_cache(None)
+def colored_points(i):
+    return frozenset((q, r, c) for q, r, c in BOARDS[i]["map"] if c)
+
+
+def visible_cells(i, center, hidden=()):
+    visible = []
+    masked = 0
+    known = set()
+    for q, r, hue in BOARDS[i]["map"]:
+        if not hue:
+            continue
+        x, y = project(q, r, center=center)
         if not (236 < x < 1066 and 50 < y < 554):
             continue
-        n += 1
+        if (q, r) in hidden:
+            masked += 1
+        else:
+            visible.append(((x, y), hue))
+            known.add((q, r, hue))
+    # 有迷雾时只核对存档确认已开放的格子，同时要求足够多的色块作为依据。
+    if masked:
+        if len(visible) < max(16, masked):
+            return []
+        # 若其他卡也能对上六成已知色格，宁可跳过，避免把相似的局部当成目标。
+        if any(
+            len(known & colored_points(j)) >= 0.6 * len(known)
+            for j in range(len(BOARDS))
+            if j != i
+        ):
+            return []
+    return visible
+
+
+def board_score(im, i, center, hidden=()):
+    colors = visible_cells(i, center, hidden)
+    px = im.load()
+    good = 0
+    n = len(colors)
+    for (x, y), c in colors:
         good += (
             sum(
                 color(px[x + u, y + v], 18) == c
@@ -43,17 +75,17 @@ def board_score(im, i, center):
     return good / max(n, 1) if n >= 6 else 0
 
 
-def check_board(im, i, center):
+def check_board(im, i, center, hidden=()):
     if im.size != (1280, 720):
         raise ValueError("画面尺寸错误")
-    if board_score(im, i, center) < 0.75:
+    if board_score(im, i, center, hidden) < 0.75:
         raise ValueError("棋盘与方案不符。检查卡名、缩放、位置及探索状态。")
     # 亮度检查可在误入预览、对话框和已有粒子时阻止继续。
     if max(im.crop((260, 14, 309, 42)).convert("L").get_flattened_data()) < 156:
         raise ValueError("请切换到制成面板并关闭弹窗")
     if (
         sum(
-            v > 145
+            v > 117
             for v in im.crop((170, 349, 203, 362)).convert("L").get_flattened_data()
         )
         > 2

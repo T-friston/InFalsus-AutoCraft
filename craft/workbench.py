@@ -41,7 +41,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .automatic import QueuePlayer, matches, planned
+from .automatic import (
+    QueuePlayer,
+    available_tasks,
+    exploration_issue,
+    matches,
+    next_mastery,
+)
 from .binview import inventory_page
 from .board import INK, Board, Guide, symbol, tile_icon
 from .cleaner import Cleaner
@@ -61,11 +67,14 @@ from .model import (
     levels,
     load_plan,
     needs,
+    needs_infusion,
     passes,
+    read_fog,
     read_progress,
     route,
     share,
     shortage,
+    skills_ready,
     title,
     validate,
 )
@@ -73,6 +82,34 @@ from .panels import Metrics, Portrait
 from .planning import battle, cleanup, materials
 from .stock import pick_stacks, read_stock
 from .tracking import Frame, Tracker, locate, watch
+
+VERIFIED = frozenset(
+    [
+        "0.2",
+        "0.3",
+        "1.1",
+        "2.1",
+        "2.2",
+        "2.3",
+        "3.1",
+        "3.2",
+        "4.3",
+        "5.1",
+        "7.1",
+        "7.2",
+        "8.1",
+        "8.2",
+        "8.3",
+        "9.1",
+        "9.2",
+        "9.3",
+        "10.1",
+        "10.2",
+        "10.3",
+        "18.1",
+        "26.1",
+    ]
+)
 
 
 def layout(parent=None, h=False, pad=0, gap=10):
@@ -248,6 +285,7 @@ class Studio(QMainWindow):
         self.chosen = set()
         self.done = set()
         self.file = None
+        self.fog = None
         self.drafts = {}
         self.bookmarks = {}
         self.history = {}
@@ -577,7 +615,10 @@ class Studio(QMainWindow):
                 symbol("drag", self.ink), name + ("   ✓" if done else "")
             )
             it.setData(Qt.ItemDataRole.UserRole, k)
-            it.setToolTip("拖动排序    " + describe(k))
+            issue = "" if done else exploration_issue(k, self.fog)
+            it.setToolTip(issue or ("拖动排序    " + describe(k)))
+            if issue:
+                it.setText(name + "   ·   " + issue)
             it.setCheckState(
                 Qt.CheckState.Checked if k in self.chosen else Qt.CheckState.Unchecked
             )
@@ -588,7 +629,7 @@ class Studio(QMainWindow):
             ok = [
                 True,
                 not done,
-                not done and not any(shortage(needs(k), levels(index(k), self.done))),
+                not done and not issue and skills_ready(k, self.done),
                 k in self.chosen,
                 done,
             ][f]
@@ -601,7 +642,7 @@ class Studio(QMainWindow):
         self.counts()
 
     def recommend(self):
-        key = next(route(self.done), None)
+        key = next_mastery(self.done, self.fog)
         if not key:
             return self.log("已完成全部精通。")
         self.search.clear()
@@ -968,6 +1009,8 @@ class Studio(QMainWindow):
         missing = "、".join(
             f"{name}差 {diff} 级" for name, diff in zip(TAGS, gaps) if diff > 0
         )
+        if needs_infusion(self.key, self.done):
+            missing = "先完成灌输解锁颜色"
         self.need.setText(
             f"参考摆法用 {n[0]} 颗豆子。"
             + (
@@ -979,7 +1022,7 @@ class Studio(QMainWindow):
         self.verified.setText(
             (
                 "已在游戏里验证"
-                if self.key in {"0.2", "0.3", "1.1"}
+                if self.key in VERIFIED
                 else "旧版曾通过"
                 if t["recorded"]
                 else "仅离线验证"
@@ -989,12 +1032,14 @@ class Studio(QMainWindow):
                 "已完成"
                 if self.key in self.done
                 else "前置技能不足"
-                if any(shortage(n, levels(self.i, self.done)))
-                else "预计可挑战"
+                if not skills_ready(self.key, self.done)
+                else exploration_issue(self.key, self.fog) or "预计可挑战"
             )
         )
-        k = next(route(self.done), None)
+        k = next_mastery(self.done, self.fog)
         suggestion = "推荐下一项    " + title(k) if k else "全部精通已完成"
+        if k and exploration_issue(k, self.fog):
+            suggestion = "先探索    " + BOARDS[index(k)]["name"]
         self.suggested.setText(suggestion)
         self.nextlabel.setText(suggestion)
         self.counts()
@@ -1416,16 +1461,21 @@ class Studio(QMainWindow):
             return self.log("请勾选要执行的精通。")
         if not self.read():
             return
-        try:
-            keys = planned([k for k in self.order if k in self.chosen], self.done)
-        except ValueError as ex:
-            return self.log(str(ex))
+        keys = [k for k in self.order if k in self.chosen and k not in self.done]
         if not keys:
             return self.log("勾选的精通已经全部完成。")
+        keys, deferred = available_tasks(keys, self.done, self.fog)
+        info = ""
+        if deferred:
+            first = next(iter(deferred))
+            info = f"暂缓 {len(deferred)} 项。{title(first)}，{deferred[first]}。"
+            if not keys:
+                return self.log(info)
+            self.log(info)
         answer = QMessageBox.question(
             self,
             "启动全自动精通",
-            f"将自动制成最多 {len(keys)} 张卡，消耗游戏粒子与卡位，使用最低效能，不安装可选技能。不会删除卡牌。\n\n请打开游戏配方列表、清除筛选，保持色彩升序。切回配方页后自动开始，最长等待 60 秒。Esc 中止。\n\n确定开始？",
+            f"本次最多制作 {len(keys)} 张卡。{info}\n使用最低效能的豆子，每张占一个卡位。不会删卡或安装可选技能。\n\n请在 60 秒内切回游戏的「配方」列表，清除筛选，粒子按色彩升序排列。切出游戏或按 Esc 可停止。\n\n确定开始？",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1444,6 +1494,8 @@ class Studio(QMainWindow):
             return self.log(str(ex))
         if mode == "制成":
             _stats, need, active = evaluate(self.i, plan)
+            if not _stats["atk"] or not _stats["def"]:
+                return self.log("攻击力和防御力都要大于 0 才能制成。")
             if not active or any(shortage(need, levels(self.i, TASKS))):
                 return self.log("方案没有激活区域或存在惩罚，请先调整。")
             quality = "最高" if self.high.isChecked() else "最低"
@@ -1754,7 +1806,7 @@ class Studio(QMainWindow):
             return
         self.pause_hud()
         self.hud_config = config
-        self.guide.panel.sync(self.guide.panel.stock, self.done)
+        self.guide.panel.sync(self.guide.panel.stock, self.done, self.fog)
         self.hud_stop = stop = threading.Event()
         tracker = Tracker(self.key, plan, follow, self.done, self.file)
         self.guide.begin(stop)
@@ -1778,6 +1830,11 @@ class Studio(QMainWindow):
             try:
                 stamp = (str(self.file), Path(self.file).stat().st_mtime_ns)
                 if stamp != self.stock_stamp or force:
+                    current_fog = read_fog(self.file)
+                    if self.fog != current_fog:
+                        self.fog = current_fog
+                        self.rebuild()
+                        self.render()
                     stock = read_stock(self.file)
                     self.stock_stamp = stamp
                     self.stock = dict(stock.counts)
@@ -1790,7 +1847,7 @@ class Studio(QMainWindow):
             or stock is not self.guide.panel.stock
             or self.guide.panel.done != self.done
         ):
-            self.guide.panel.sync(stock, self.done)
+            self.guide.panel.sync(stock, self.done, self.fog)
 
     def on_frame(self, item):
         stop, frame = item
@@ -1872,6 +1929,7 @@ class Studio(QMainWindow):
         if self.file:
             try:
                 self.done = read_progress(self.file)
+                self.fog = read_fog(self.file)
             except (ValueError, OSError) as ex:
                 self.log(str(ex))
             self.chosen -= self.done

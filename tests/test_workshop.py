@@ -120,6 +120,23 @@ class WorkshopTests(unittest.TestCase):
                 after.paste("white", box)
                 self.assertFalse(can_repick(before, after, 0, "r1"))
 
+    def test_verify_slot_before_hover(self):
+        # 鼠标靠近粒子会触发蓝色光晕，导致第一次复核失效。
+        im = Image.new("RGB", (1280, 720))
+        im.paste("white", (446, 557, 470, 565))
+        player = Player.__new__(Player)
+        player.capture = Mock(return_value=im)
+        player.click = Mock()
+        player.move = Mock()
+
+        def current_page(frame):
+            _, y = player.move.call_args.args
+            return [None] * 6 + ["g1" if y < 640 else None]
+
+        with patch("craft.desktop.page", side_effect=current_page):
+            player.choose(6, "g1", False, False)
+        player.click.assert_called_once_with(555, 682, 0.35)
+
     def test_picker_retries_only_if_unchanged(self):
         im = Image.new("RGB", (1280, 720))
         ready = im.copy()

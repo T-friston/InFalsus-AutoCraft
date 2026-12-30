@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 from PIL import ImageChops, ImageStat
 
-from .automatic import matches
+from .automatic import exploration_issue, matches, next_mastery
 from .binview import inventory_page
 from .desktop import Player
 from .encounter import Loadout, analyze, is_loadout, playing, song_screen
@@ -17,11 +17,10 @@ from .model import (
     COLORS,
     TASKS,
     index,
-    levels,
-    needs,
+    read_fog,
     read_progress,
     route,
-    shortage,
+    skills_ready,
     title,
 )
 from .vision import color
@@ -212,6 +211,7 @@ class Tracker:
         self.done = set(done)
         self.file = Path(file) if file else None
         self.stamp = None
+        self.fog = None
         self.previous = None
         self.portrait = None
         self.last = None
@@ -219,14 +219,14 @@ class Tracker:
 
     def update_route(self):
         self.order = list(route(self.done))
-        self.recommended = next(iter(self.order), None)
+        self.recommended = next_mastery(self.done, self.fog)
 
     def refresh(self):
         if self.file:
             try:
                 stamp = self.file.stat().st_mtime_ns
                 if stamp != self.stamp:
-                    self.done = read_progress(self.file)
+                    self.done, self.fog = read_progress(self.file), read_fog(self.file)
                     self.stamp = stamp
                     self.update_route()
             except (ValueError, OSError):
@@ -240,6 +240,8 @@ class Tracker:
                 return Frame("粒子库存", bounds, scene="粒子")
             if matches(im, "配方") or matches(im, "大卡片"):
                 key = self.recommended if self.follow else self.key
+                if self.follow and key and (issue := exploration_issue(key, self.fog)):
+                    return Frame(title(key) + "，" + issue, bounds, scene="配方")
                 return Frame(
                     "建议挑战   " + title(key)
                     if key
@@ -310,7 +312,13 @@ class Tracker:
                 "锁定的工坊草稿为空。请先在工坊放置粒子，或切回精通参考摆法。", bounds
             )
         tag = "已完成 · 练习" if k in self.done else "精通引导"
-        if self.follow and any(shortage(needs(k), levels(i, self.done))):
+        if (
+            self.follow
+            and k not in self.done
+            and (issue := exploration_issue(k, self.fog))
+        ):
+            return Frame(title(k) + "，" + issue, bounds)
+        if self.follow and self.recommended and not skills_ready(k, self.done):
             return Frame(
                 title(k) + "  前置不足，建议先做  " + title(self.recommended), bounds
             )
