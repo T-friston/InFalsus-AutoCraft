@@ -10,9 +10,10 @@ from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from .board import tile_icon
-from .encounter import advice, forecast, recommend
+from .encounter import advice, battle_lines, forecast, recommend
 from .model import COLORS, NAMES, SHAPES, TASKS, route, title
 from .recall import POOLS, drops, gives
+from .stock import pick_stacks
 
 # 第三章中覆盖该颜色全部三档粒子的单色回想。
 FARMS = {
@@ -104,11 +105,16 @@ class Companion(QWidget):
         self.view = "概览"
         self.place_handler = None
         self.notice = ""
+        self.help_open = False
         self.detail = ""
         self.tolerance = 10
         self.recall = ""
         self.recall_until = 0
         self.quantity = 50
+        self.clean_handler = None
+        self.review = None
+        self.clean_result = ""
+        self.digits = None
         self.stock = None
         self.done = frozenset()
         self.next_key = None
@@ -143,6 +149,8 @@ class Companion(QWidget):
         self.handle = Handle(self)
         self.handle.setObjectName("title")
         head.addWidget(self.handle, 1)
+        self.explain = self.button(head, "说明", self.toggle_help, "link")
+        self.explain.setFixedWidth(38)
         self.small = self.button(head, "−", lambda: self.scale(-1), "tool")
         self.big = self.button(head, "＋", lambda: self.scale(1), "tool")
         self.collapse = self.button(head, "▴", self.fold, "tool")
@@ -188,7 +196,9 @@ class Companion(QWidget):
         return w
 
     def select(self, key):
+        self.help_open = False
         self.detail = ""
+        self.review = self.digits = None
         self.chapter = 0
         self.view = "概览"
         self.active = key
@@ -223,7 +233,7 @@ class Companion(QWidget):
         return self.folded or self.play_fold
 
     def fold(self):
-        if self.frame and self.frame.scene == "自动摆放":
+        if self.frame and self.frame.scene in ("自动摆放", "自动清理"):
             return
         self.folded = not self.is_folded
         self.play_fold = False
@@ -234,8 +244,11 @@ class Companion(QWidget):
             return
         dx = self.game.width()
         dy = self.game.height()
-        if self.frame and self.frame.scene == "自动摆放":
-            self.move(self.game.topLeft() + QPoint(5, 5))
+        if self.frame and self.frame.scene in ("自动摆放", "自动清理"):
+            if self.frame.scene == "自动清理":
+                self.move(self.game.topRight() + QPoint(-self.width() - 8, 8))
+            else:
+                self.move(self.game.topLeft() + QPoint(5, 5))
             return
         if requested is not None:
             offset = requested - self.game.topLeft()
@@ -260,6 +273,8 @@ class Companion(QWidget):
         ):
             self.detail = ""
             self.near = 0
+            self.help_open = False
+            self.review = self.digits = None
             self.play_fold = frame.scene == "演奏"
         if frame.scene != "选曲" or not self.frame or self.frame.text != frame.text:
             self.which = ""
@@ -329,9 +344,9 @@ class Companion(QWidget):
         f = self.frame
         if f is None:
             return
-        self.handle.setText(
-            "◆  助手" if self.is_folded else "◆  拼豆助手    ·    " + f.scene
-        )
+        self.handle.setText("◆  助手" if self.is_folded else "拼豆助手 · " + f.scene)
+        self.explain.setVisible(not self.is_folded)
+        self.explain.setText("返回" if self.help_open else "说明")
         self.small.setVisible(not self.is_folded)
         self.big.setVisible(not self.is_folded)
         self.collapse.setText("▾" if self.is_folded else "▴")
@@ -353,16 +368,19 @@ class Companion(QWidget):
             box = QVBoxLayout(self.page_widget)
             box.setContentsMargins(0, 2, 0, 2)
             box.setSpacing(7)
-            running = f.scene == "自动摆放"
+            running = f.scene in ("自动摆放", "自动清理")
             for btn in self.nav.values():
                 btn.setVisible(not running)
-            for btn in (self.small, self.big, self.collapse):
+            for btn in (self.explain, self.small, self.big, self.collapse):
                 btn.setVisible(not running)
             if running:
                 self.setFixedWidth(172)
-                self.handle.setText("正在摆放豆子")
-                self.button(box, "停止摆放", self.guide.stop.set, "primary")
-            elif self.active == "库存":
+                task = "清理" if f.scene == "自动清理" else "摆放"
+                self.handle.setText(f"正在{task}豆子")
+                self.button(box, "停止" + task, self.guide.stop.set, "primary")
+            elif self.help_open:
+                self.help_page(box)
+            elif self.active == "库存" or (self.active == "跟随" and f.scene == "粒子"):
                 self.inventory(box)
             elif self.active == "战前" or (
                 self.active == "跟随" and f.scene in ("配卡", "选曲")
@@ -387,11 +405,116 @@ class Companion(QWidget):
                 )
                 self.label(
                     box,
-                    "想拼豆就打开「配方」。想看能不能赢，点选曲页的「装备配置」。",
+                    "打开「配方」看摆法，「粒子」清库存，「装备配置」看胜负预测。",
                     "fine",
                 )
             self.page_widget.show()
         self.fit_height()
+
+    def toggle_help(self):
+        self.review = None
+        self.help_open = not self.help_open
+        self.render()
+
+    def help_page(self, box):
+        scene = self.frame.scene
+        tab = self.active
+        if tab == "跟随":
+            tab = {
+                "粒子": "库存",
+                "配卡": "战前",
+                "选曲": "战前",
+                "配方": "拼豆",
+                "拼豆": "拼豆",
+            }.get(scene, "跟随")
+        if tab == "拼豆":
+            items = [
+                (
+                    "从哪里开始",
+                    "在游戏「配方」选卡，点「制成」打开棋盘。小窗会显示当前卡的精通摆法。",
+                ),
+                (
+                    "自己拼",
+                    "选图中同色同形的豆子，中心对准白点。放好一颗就点「下一步」。",
+                ),
+                (
+                    "自动拼完",
+                    "先清空棋盘并缩到最小，粒子栏选全部、色彩升序、第一页。助手摆完后由你决定是否制成。",
+                ),
+            ]
+        elif tab == "库存" and self.view == "整理":
+            items = [
+                (
+                    "选数量",
+                    "点中间的数字输入颗数。游戏按格删除，例如 ×4 就会一次删掉 4 颗。凑不齐时可改用建议数量。",
+                ),
+                (
+                    "自动删除",
+                    "在游戏里打开「配方 → 粒子」，清除筛选并回到顶部。点「核对删除清单」，再点「确认删除」。",
+                ),
+                (
+                    "中途停止",
+                    "点「停止清理」或切出游戏。已删的批次不会撤销。清理前的存档备份路径见主窗口日志。",
+                ),
+            ]
+        elif tab == "库存":
+            items = [
+                (
+                    "查一颗豆子",
+                    "点「查看全部库存」，选颜色，再对照形状。最高效能是这个形状当前最好的一颗。",
+                ),
+                (
+                    "看缺口",
+                    "「缺什么」按所有未完成精通的参考摆法统计。下方列出能刷到这些豆子的第三章回想。",
+                ),
+                (
+                    "腾出空间",
+                    "点「整理多余豆子」选数量。要执行删除，请到游戏的「粒子」页。",
+                ),
+            ]
+        elif tab == "战前" and scene == "选曲":
+            items = [
+                (
+                    "查掉落",
+                    "小窗列出当前回想能掉的粒子。缺料时会标出能在这里补齐的种类。",
+                ),
+                ("校对回想", "识别有误时按章节选回想。校对只改变小窗里的掉落说明。"),
+                (
+                    "看能否打赢",
+                    "在游戏里点「装备配置」，让上下两组总攻防完整显示。换卡后会重新计算。",
+                ),
+            ]
+        elif tab == "战前":
+            items = [
+                (
+                    "基础分",
+                    "选曲后点「装备配置」。达到这个分数，预计伤害就够击败对手。基础分不含 Shiny 额外加分。",
+                ),
+                (
+                    "BREAK 上限",
+                    "漏键次数不超过这个数，预计能赢下遭遇。普通演奏另有血条。读不到音符总数时，这里显示漏键比例。",
+                ),
+                (
+                    "调整预期",
+                    "点「查看详细计算」修改 NEAR 比例。点「推荐配卡」选平时的漏键比例，查看攻击或防御还差多少。",
+                ),
+            ]
+        else:
+            items = [
+                (
+                    "跟随游戏",
+                    "进入制成页看摆法，进入粒子页看库存，进入配卡页看胜负。点其他标签可固定页面。",
+                ),
+                (
+                    "找下一项精通",
+                    "按小窗推荐的卡名和挑战编号去「配方」选卡。若进度不对，在主窗口点「读取进度」。",
+                ),
+                ("移动小窗", "拖动标题栏换位置。点 − 或 ＋ 调宽度，点右侧三角收起。"),
+            ]
+        for title_, description in items:
+            self.label(box, title_, "title")
+            self.label(box, description)
+        self.button(box, "返回当前页面", self.toggle_help, "primary")
 
     def fit_height(self):
         # 隐藏时 Qt 不计算折行和按钮的大小。窗口首次显示后按实际宽度再量一次。
@@ -401,7 +524,7 @@ class Companion(QWidget):
         layout.activate()
         if self.is_folded:
             height = 41
-        elif self.frame and self.frame.scene == "自动摆放":
+        elif self.frame and self.frame.scene in ("自动摆放", "自动清理"):
             height = 87
         else:
             height = max(
@@ -585,7 +708,7 @@ class Companion(QWidget):
                     )
         else:
             self.button(box, "点选回想，核对掉落", lambda: self.pick_recall(1))
-        self.label(box, "想知道能不能赢？点右下的「装备配置」。")
+        self.label(box, "点「装备配置」查看胜负预测和 BREAK 上限。")
 
     def show_detail(self, kind=""):
         self.detail = kind
@@ -597,10 +720,10 @@ class Companion(QWidget):
             if f.scene == "选曲":
                 self.song(box)
             elif f.scene == "配卡":
-                self.label(box, "正在看这套卡能不能赢", "headline")
+                self.label(box, "正在读取双方攻防", "headline")
                 self.label(box, "请让上下两组总攻防都露出来。", "fine")
             else:
-                self.label(box, "想知道能不能赢？", "headline")
+                self.label(box, "战前预测", "headline")
                 self.label(box, "选好歌和回想，点右下角的「装备配置」。")
             return
         v = f.loadout
@@ -608,7 +731,7 @@ class Companion(QWidget):
         a = advice(v, self.near, self.tolerance)
         if self.detail == "计算":
             self.button(box, "‹  返回战前建议", self.show_detail)
-            self.label(box, "只估算能否赢下遭遇", "headline")
+            self.label(box, "双方总攻防", "headline")
             self.label(
                 box,
                 f"我方    攻 {v.attack:,}    防 {v.defense:,}\n对手    攻 {v.enemy_attack:,}    防 {v.enemy_defense:,}",
@@ -643,13 +766,13 @@ class Companion(QWidget):
             elif z.output <= 1:
                 self.label(box, "这时攻击不够。要打得更准，或换卡。", "warning")
             self.label(
-                box, "没算技能、共鸣和额外加分。歌曲能否通关还要看漏键的时机。", "fine"
+                box, "基础分不含额外加分。这里算的是遭遇胜负，演奏血条另算。", "fine"
             )
             return
         if self.detail == "换卡":
             self.button(box, "‹  返回战前建议", self.show_detail)
             self.label(box, "推荐配卡", "headline")
-            self.label(box, "你通常会漏掉多少音符？", "fine")
+            self.label(box, "选预计 BREAK 比例，查看所需攻防。", "fine")
             row = self.row(box)
             for n in (5, 10, 20):
                 self.button(
@@ -673,27 +796,19 @@ class Companion(QWidget):
                 )
             self.label(
                 box,
-                f"按 {self.near}% NEAR 估算。换卡后会重新看总攻防，技能效果另算。",
+                f"按 {self.near}% NEAR 估算。换卡后会自动重算。",
                 "fine",
             )
             return
-        self.label(box, a.title, "metric" if z.misses * 20 >= z.notes else "caution")
-        if self.recall:
-            self.label(box, "回想    " + self.recall, "fine")
-        if v.song:
-            self.label(box, "歌曲    " + v.song, "fine")
-        row = self.row(box)
-        for name, grade in (("攻击", a.attack), ("防御", a.defense)):
-            badge = self.label(
-                row,
-                name + "   " + grade,
-                "good" if grade in ("充足", "够用") else "weak",
-            )
-            badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.label(box, a.action, "headline")
-        self.label(box, "打歌还要看漏键情况，尽量别连续漏。", "fine")
-        if self.near:
-            self.label(box, f"已按 {self.near}% NEAR 估算", "fine")
+        result, score, limit = battle_lines(v, self.near)
+        self.label(
+            box, "遭遇 · " + result, "metric" if z.misses * 20 >= z.notes else "caution"
+        )
+        if v.song or self.recall:
+            self.label(box, "  ·  ".join(filter(None, (v.song, self.recall))), "fine")
+        self.label(box, score, "headline")
+        self.label(box, limit, "good" if z.misses >= 0 else "weak")
+        self.label(box, f"按 {self.near}% NEAR 估算，未计技能和共鸣。", "fine")
         row = self.row(box)
         self.button(row, "推荐配卡", lambda: self.show_detail("换卡"), "primary")
         self.button(row, "查看详细计算", lambda: self.show_detail("计算"))
@@ -707,6 +822,10 @@ class Companion(QWidget):
         self.render()
 
     def inventory(self, box):
+        if self.clean_result:
+            self.label(box, self.clean_result, "headline")
+            self.button(box, "返回库存", lambda: self.switch("概览"), "primary")
+            return
         if self.stock is None:
             self.label(box, "等待读取粒子库存", "headline")
             self.label(
@@ -742,13 +861,8 @@ class Companion(QWidget):
                         lambda: self.switch("缺口"),
                     )
             else:
-                self.label(box, "豆子够用了" if keys else "精通已全部完成", "metric")
                 self.label(
-                    box,
-                    "按参考摆法，能拼完剩下的精通。"
-                    if keys
-                    else "没有需要预留的精通材料。",
-                    "fine",
+                    box, "剩余精通材料齐全" if keys else "精通已全部完成", "metric"
                 )
             self.label(
                 box,
@@ -777,6 +891,7 @@ class Companion(QWidget):
                     lambda c=c: self.filter(c),
                     "on" if self.color == c else "",
                 )
+            self.label(box, "余下所需按尚未完成的精通统计。", "fine")
             header = self.row(box)
             self.label(header, "形状", "fine").setFixedWidth(57)
             for t in ("库存", "最高效能", "余下所需"):
@@ -816,29 +931,134 @@ class Companion(QWidget):
                     self.label(box, f"{NAMES[c]}    {FARMS[c]}")
             self.pager(box, len(short))
         else:
-            row = self.row(box)
-            self.button(row, "−10", lambda: self.amount(-10))
-            self.label(row, f"  {self.quantity} 颗")
-            self.button(row, "+10", lambda: self.amount(10))
-            self.button(row, "+100", lambda: self.amount(100))
-            picks = self.stock.organize(keys, self.quantity)
-            self.label(box, f"可整理 {sum(picks.values())} 颗，只列清单，不会删除。")
-            for (k, v), n in list(picks.items())[self.page * 6 : self.page * 6 + 6]:
+            self.cleanup(box, keys)
+            return
+        self.label(box, "本机存档  ·  游戏存盘后更新", "fine")
+
+    def cleanup(self, box, keys):
+        if self.digits is not None:
+            self.label(box, "输入要删除的颗数", "fine")
+            self.label(box, (self.digits or "0") + " 颗", "metric")
+            for group in ("123", "456", "789", ("清空", "0", "退格")):
                 row = self.row(box)
-                icon = self.label(row, "")
-                icon.setPixmap(tile_icon(k).pixmap(QSize(28, 22)))
-                icon.setFixedWidth(36)
-                self.label(row, f"{NAMES[k[0]]}色 {k[1]} 号    效能 {v}     × {n}")
-            self.pager(box, len(picks))
+                for d in group:
+                    self.button(row, d, lambda d=d: self.type_digit(d))
+            row = self.row(box)
+            self.button(row, "取消", lambda: self.switch("整理"))
+            self.button(
+                row,
+                "完成",
+                lambda: self.amount(int(self.digits or 0) - self.quantity),
+                "primary",
+            ).setEnabled(int(self.digits or 0) > 0)
+            return
+        picks = pick_stacks(self.stock, keys, self.quantity)
+        n = sum(t[2] for t in picks)
+        ready = self.frame.scene == "粒子" and self.clean_handler is not None
+        if self.review and (not ready or self.review != picks):
+            self.review = None
+        if self.review:
+            self.label(box, f"确定删除 {n} 颗豆子？", "headline")
             self.label(
                 box,
-                "先预留精通用量和每种 10 颗，再挑效能低的普通豆子。",
+                "　".join(
+                    f"{NAMES[c]} {sum(r[2] for r in picks if r[0][0] == c)}"
+                    for c in COLORS
+                    if any(r[0][0] == c for r in picks)
+                ),
+            )
+            self.label(
+                box,
+                f"库存 {sum(self.stock.counts.values()):,} → {sum(self.stock.counts.values()) - n:,} 颗",
+                "title",
+            )
+            self.label(
+                box,
+                "助手会先备份存档，再分颜色勾选并删除。清理时请勿移动鼠标。",
+                "warning",
+            )
+        else:
+            self.label(box, "点数字输入要删除的颗数", "fine")
+            row = self.row(box)
+            self.button(row, "−10", lambda: self.amount(-10))
+            self.button(row, "−1", lambda: self.amount(-1))
+            self.button(
+                row, f"{self.quantity} 颗", lambda: self.type_digit("清空"), "on"
+            ).setMinimumWidth(72)
+            self.button(row, "+1", lambda: self.amount(1))
+            self.button(row, "+10", lambda: self.amount(10))
+            self.label(
+                box,
+                "优先删效能低、余量多的普通豆。保留未完成精通所需的豆子，每种再留 10 颗。",
                 "fine",
             )
-        self.label(box, "本机存档  ·  游戏存盘后更新", "fine")
+            if n != self.quantity:
+                if n:
+                    self.label(box, "游戏只能整组删除，凑不齐所选颗数。", "warning")
+                    self.button(
+                        box, f"改为 {n} 颗", lambda: self.amount(n - self.quantity)
+                    )
+                else:
+                    self.label(box, "没有符合条件的整组。可调大数量再试。", "warning")
+        if n:
+            self.label(box, f"待删除　{len(picks)} 组，共 {n} 颗", "title")
+        for k, v, count, _ in picks[self.page * 6 : self.page * 6 + 6]:
+            row = self.row(box)
+            icon = self.label(row, "")
+            icon.setPixmap(tile_icon(k).pixmap(QSize(28, 22)))
+            icon.setFixedWidth(36)
+            self.label(row, f"{NAMES[k[0]]}色 {k[1]} 号    效能 {v}     × {count}")
+        self.pager(box, len(picks))
+        if self.review:
+            row = self.row(box)
+            self.button(row, "取消", lambda: self.switch("整理"))
+            self.button(row, f"确认删除 {n} 颗", self.confirm_clean, "primary")
+        else:
+            if not ready:
+                self.label(box, "先在游戏里打开「配方 → 粒子」。", "warning")
+            else:
+                self.label(
+                    box,
+                    "自动按效能升序检查每色前 6 行。跳过特性豆、7/8 号和效能 ≥ 750 的豆子。",
+                    "fine",
+                )
+            self.button(
+                box, "核对删除清单", lambda: self.review_clean(picks), "primary"
+            ).setEnabled(ready and n == self.quantity and n > 0)
+
+    def type_digit(self, d):
+        if d == "清空":
+            self.digits = ""
+        elif d == "退格":
+            self.digits = self.digits[:-1]
+        else:
+            self.digits = (self.digits + d).lstrip("0")[:4]
+        self.render()
+
+    def review_clean(self, picks):
+        if (
+            self.frame.scene == "粒子"
+            and picks
+            and sum(t[2] for t in picks) == self.quantity
+        ):
+            self.review = picks
+            self.page = 0
+            self.render()
+
+    def confirm_clean(self):
+        picks, self.review = self.review, None
+        if not picks or not self.clean_handler or self.frame.scene != "粒子":
+            return
+        if (
+            picks == pick_stacks(self.stock, set(TASKS) - self.done, self.quantity)
+            and sum(t[2] for t in picks) == self.quantity
+        ):
+            self.clean_handler(self.frame, picks)
 
     def switch(self, view):
         self.view = view
+        self.clean_result = ""
+        self.review = self.digits = None
         self.page = 0
         self.render()
 
@@ -847,7 +1067,8 @@ class Companion(QWidget):
         self.render()
 
     def amount(self, delta):
-        self.quantity = min(9999, max(0, self.quantity + delta))
+        self.review = self.digits = None
+        self.quantity = min(9999, max(1, self.quantity + delta))
         self.page = 0
         self.render()
 
@@ -866,6 +1087,7 @@ class Companion(QWidget):
         self.render()
 
     def sync(self, stock, done):
+        self.review = self.digits = None
         self.stock = stock
         self.done = frozenset(done)
         self.next_key = next(route(done), None)

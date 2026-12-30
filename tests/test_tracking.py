@@ -100,7 +100,8 @@ class TrackingTests(unittest.TestCase):
         ok.move.assert_not_called()
 
     @patch("craft.tracking.matches", side_effect=lambda im, name: name == "配方")
-    def test_progress_changes_after_craft(self, _):
+    @patch("craft.tracking.inventory_page", return_value=False)
+    def test_progress_changes_after_craft(self, _page, _):
         t = Tracker("0.1", [], True, set(), "sample.sav")
         with (
             patch.object(

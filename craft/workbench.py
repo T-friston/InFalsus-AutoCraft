@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QStyle,
@@ -41,15 +42,18 @@ from PySide6.QtWidgets import (
 )
 
 from .automatic import QueuePlayer, matches, planned
+from .binview import inventory_page
 from .board import INK, Board, Guide, symbol, tile_icon
+from .cleaner import Cleaner
 from .desktop import targets
-from .encounter import advice, analyze, forecast
+from .encounter import analyze, battle_lines
 from .model import (
     BOARDS,
     COLORS,
     DATA,
     NAMES,
     SHAPES,
+    TAGS,
     TASKS,
     describe,
     evaluate,
@@ -67,7 +71,7 @@ from .model import (
 )
 from .panels import Metrics, Portrait
 from .planning import battle, cleanup, materials
-from .stock import read_stock
+from .stock import pick_stacks, read_stock
 from .tracking import Frame, Tracker, locate, watch
 
 
@@ -256,6 +260,7 @@ class Studio(QMainWindow):
         self.stop = threading.Event()
         self.guide = Guide()
         self.guide.panel.place_handler = self.place_from_hud
+        self.guide.panel.clean_handler = self.clean_from_hud
         self.hud_enabled = True
         self.hud_stop = None
         self.hud_config = None
@@ -328,7 +333,7 @@ class Studio(QMainWindow):
         self.timer.timeout.connect(self.ping)
         self.timer.start(1800)
         self.log("已载入 42 张配方和 85 项精通。")
-        self.log("勾选任务可调整顺序，单击任务查看设置。")
+
         if not self.done:
             self.log("可读取游戏存档，跳过已经完成的精通。")
 
@@ -452,6 +457,7 @@ class Studio(QMainWindow):
         self.search.setPlaceholderText("搜索卡牌")
         self.search.setClearButtonEnabled(True)
         self.filter = combo(r, ["全部任务", "未完成", "可挑战", "已勾选", "已完成"])
+        label(left, "单击看摆法，勾选加入任务，拖动调整顺序。", "muted", True)
         self.list = widget(left, QListWidget(), 1)
         self.list.setItemDelegate(QueueDelegate(self.list))
         self.list.setDragDropMode(QAbstractItemView.DragDropMode.InternalMove)
@@ -504,13 +510,14 @@ class Studio(QMainWindow):
         self.suggested = label(right, "", "blue", True)
         button(right, "定位下一项推荐精通", self.recommend)
         button(right, "查看队列材料", lambda: self.inventory(True))
+        button(right, "自动清理豆子", self.open_cleanup)
 
     def mode_changed(self):
         self.instruction.setText(
             [
-                "从游戏「配方」列表开始。自动制成会消耗粒子，请提前留出卡位。",
-                "从对应空白棋盘开始，缩到最小。摆完后由你确认。",
-                "检查棋盘与粒子种类，可能平移或翻页，不制成。",
+                "勾选左侧精通，点「开始任务」后切回游戏的「配方」列表。助手按顺序选卡、摆豆并制成。每张卡都会消耗豆子并占用卡位。",
+                "在游戏里打开这张卡的空棋盘，缩到最小。助手摆完就停，最后由你点「制成」。",
+                "打开这张卡的空棋盘并缩到最小。助手会移动棋盘、翻页核对豆子，检查结果见右侧日志。",
             ][self.runmode.currentIndex()]
         )
 
@@ -663,6 +670,9 @@ class Studio(QMainWindow):
         v = layout(self.left, gap=4)
         self.metrics = widget(v, Metrics(), 1)
         self.full = widget(v, QCheckBox("模拟满技能"))
+        self.full.setToolTip(
+            "勾选后按技能全解锁计算。取消勾选后按已读取的精通进度计算。"
+        )
         self.full.setChecked(True)
         self.full.toggled.connect(self.render)
         self.board = widget(l, Board(True), 65)
@@ -672,6 +682,12 @@ class Studio(QMainWindow):
         self.right.setMinimumWidth(208)
         self.right.setMaximumWidth(265)
         v = layout(self.right, gap=5)
+        label(
+            v,
+            "工坊试拼不消耗豆子。点「提示一颗」看下一个落点，点「参考摆法」替换当前摆法。",
+            "muted",
+            True,
+        )
         self.portrait = widget(v, Portrait(), 1)
         self.portrait.setToolTip("跟随游戏打开对应棋盘，即可在本次会话中显示卡面")
         r = row(v, 4)
@@ -681,6 +697,7 @@ class Studio(QMainWindow):
             v, "载入进阶方案", lambda: self.change(DATA["extras"][str(self.i)])
         )
         button(v, "带入游戏辅助", self.use_draft, "start")
+        label(v, "带入后可在游戏里按草稿摆放。制成前还能修改。", "muted", True)
         self.trialinfo = label(col, "", "muted")
         self.trialinfo.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.trialinfo.setMinimumWidth(1)
@@ -694,8 +711,10 @@ class Studio(QMainWindow):
             self.colors.append(b)
         r.addStretch()
         self.diff = label(r, "", "muted")
-        button(r, "记住摆法", self.bookmark)
-        button(r, "交换", self.swap)
+        button(r, "记住摆法", self.bookmark).setToolTip(
+            "保留当前摆法，继续试拼时可对比攻防和惩罚。"
+        )
+        button(r, "交换", self.swap).setToolTip("把当前摆法和上次记住的摆法对调。")
         self.stockbtn = button(r, "核对库存", lambda: self.inventory(False))
         r = row(col, 4)
         r.addStretch()
@@ -903,7 +922,9 @@ class Studio(QMainWindow):
                 self.log(str(ex))
 
     def trial(self, m):
-        text = "左键放置   ·   右键移除   ·   滚轮缩放   ·   中键平移   ·   数字 1 至 8 选形状"
+        text = (
+            "先在下方选豆子   ·   左键放置   ·   右键移除   ·   滚轮缩放   ·   中键平移"
+        )
         if m:
             stats, need, _ = evaluate(self.i, [*self.plan, m])
             text = (
@@ -938,19 +959,28 @@ class Studio(QMainWindow):
         t = TASKS[self.key]
         self.preview.load(self.i, t["plan"])
         self.name.setText(title(self.key))
-        self.goal.setText("零惩罚    " + describe(self.key))
+        self.goal.setText("精通条件　总惩罚为 0，" + describe(self.key))
         self.reward.setText(
             "奖励    " + "、".join(f"{k} +{v}" for k, v in t["reward"].items())
         )
         n = needs(self.key)
+        gaps = shortage(n, levels(self.i, self.done))
+        missing = "、".join(
+            f"{name}差 {diff} 级" for name, diff in zip(TAGS, gaps) if diff > 0
+        )
         self.need.setText(
-            f"粒子额度 {n[0]}     超界 {n[1]}     重叠 {n[2]}     乖离 {n[3]}"
+            f"参考摆法用 {n[0]} 颗豆子。"
+            + (
+                f"还需提升角色技能，{missing}。"
+                if missing
+                else "当前角色技能满足要求。"
+            )
         )
         self.verified.setText(
             (
-                "新版实机通过"
+                "已在游戏里验证"
                 if self.key in {"0.2", "0.3", "1.1"}
-                else "旧脚本有过关记录"
+                else "旧版曾通过"
                 if t["recorded"]
                 else "仅离线验证"
             )
@@ -1038,7 +1068,7 @@ class Studio(QMainWindow):
         self.hudboard = widget(guide, Board(), 1)
         label(
             guide,
-            "打开助手后，游戏在前台就会显示小窗。拖动标题栏换位置，点右上角收起。点「自动拼完」只摆豆子，不点制成。",
+            "游戏在前台时显示小窗。拖标题栏移动，点 ± 调宽度。自动摆放从空棋盘开始，自动制成会消耗豆子。",
             "muted",
             True,
         )
@@ -1060,19 +1090,34 @@ class Studio(QMainWindow):
         button(top, "读取配卡截图", self.open_shot)
         self.live_result = label(
             right,
-            "打开游戏的卡牌配置页，自动读取双方总攻防。也可直接选择本机截图。",
+            "在选曲页点「装备配置」，或导入完整配卡截图。这里会显示遭遇胜负、需要的基础分和 BREAK 上限。",
             "tip",
             True,
         )
-        self.advanced = QWidget()
+        self.reading_help = label(
+            right,
+            "基础分决定伤害，BREAK 会额外扣血。两项同时满足时，预计能赢下这场遭遇。普通演奏的血条另算。",
+            "muted",
+            True,
+        )
+        self.advanced = QScrollArea()
+        self.advanced.setWidgetResizable(True)
+        self.advanced.setFrameShape(QScrollArea.Shape.NoFrame)
+        self.advanced.setStyleSheet(
+            "QScrollArea, QScrollArea > QWidget > QWidget {background:transparent;}"
+        )
+        content = QWidget()
+        self.advanced.setWidget(content)
         self.detail_button = button(right, "查看详细计算", self.toggle_calculation)
-        right.addWidget(self.advanced)
+        right.addWidget(self.advanced, 1)
         self.advanced.hide()
-        details = layout(self.advanced)
+        details = layout(content, gap=7)
         self.baseline = label(details, "", "muted", True)
-        label(details, "以下可手动校正，用于估算共鸣效果。", "muted", True)
+        label(
+            details, "输入总音符数和预计判定数，查看计入共鸣后的结果。", "muted", True
+        )
         grid = QGridLayout()
-        grid.setSpacing(12)
+        grid.setSpacing(7)
         details.addLayout(grid)
         self.fields = []
         for i, t in enumerate(
@@ -1082,30 +1127,46 @@ class Studio(QMainWindow):
                 "对方攻击",
                 "对方防御",
                 "总音符数",
-                "预计 NEAR",
-                "预计 BREAK",
+                "NEAR 个数",
+                "BREAK 个数",
             ]
         ):
             a, b = divmod(i, 2)
-            grid.addWidget(QLabel(t), a * 2, b)
+            grid.addWidget(QLabel(t), a, b * 2)
             s = spin()
             self.fields.append(s)
-            grid.addWidget(s, a * 2 + 1, b)
+            grid.addWidget(s, a, b * 2 + 1)
             s.valueChanged.connect(self.calculate)
         self.result = label(
             details, "输入双方攻防和总音符数，估算可承受的 BREAK 数。", "tip", True
         )
         label(
             details,
-            "按五段均分、每段约八成共鸣估算。忽略双方技能、回复和额外伤害。结果不能保证通关，进度条模式不适用。",
+            "假设五段音符和失误均匀分布，每段有 80% 的音符打到 EXACT 时触发共鸣。未计技能和回复。",
             "muted",
             True,
         )
-        right.addStretch()
+        details.addStretch()
+        self.help_space = widget(right, QWidget(), 1)
+        self.hud_help = widget(right, QWidget())
+        help_layout = layout(self.hud_help)
+        help_row = row(help_layout)
+        label(help_row, "游戏小窗用法", "title")
+        help_row.addStretch()
+        button(help_row, "自动清理豆子", self.open_cleanup)
+        label(
+            help_layout,
+            "跟随　切换游戏页面时，自动切换提示。\n拼豆　在「配方」点「制成」，按白点逐颗放。\n库存　查缺料和掉落。到「粒子」页可自动清理。\n战前　选曲看回想掉落，配卡看胜负预测。",
+            "muted",
+            True,
+        )
 
     def toggle_calculation(self):
         show = self.advanced.isHidden()
         self.advanced.setVisible(show)
+        self.reading_help.setVisible(not show)
+        self.hud_help.setVisible(not show)
+        self.help_space.setVisible(not show)
         self.detail_button.setText("收起详细计算" if show else "查看详细计算")
 
     def open_shot(self):
@@ -1139,22 +1200,11 @@ class Studio(QMainWindow):
         return True
 
     def show_battle(self, v, origin):
-        z = forecast(v)
-        a = advice(v)
+        result, score, limit = battle_lines(v)
         self.live_result.setText(
-            f"{origin}   {v.song or '当前配卡'}   ·   {a.title}\n攻击{a.attack}    防御{a.defense}\n{a.action}打歌时别连续漏键。"
+            f"{origin}   {v.song or '当前配卡'}   ·   遭遇 · {result}\n{score}\n{limit}\n按 0% NEAR 估算，未计技能和共鸣。"
         )
-        msg = "只估算能否打赢对手。"
-        if z.output <= 1:
-            msg += f"\n不计共鸣，输出需基础分 ≥ {z.score:,}"
-        if z.misses >= 0:
-            msg += (
-                f"\n零 NEAR 时 BREAK ≤ {z.misses} / {z.notes}"
-                if v.notes
-                else f"\n零 NEAR 时 BREAK 占比 ≤ {z.misses / 100:.2f}%"
-            )
-        msg += "\n只估算遭遇，未计技能和额外加分。"
-        self.baseline.setText(msg)
+        self.baseline.setText("配卡页下方是我方，上方是对手。识别有误时可在下方修改。")
         self.last_reading = v
         for w, x in zip(
             self.fields,
@@ -1176,21 +1226,21 @@ class Studio(QMainWindow):
         except ValueError:
             self.result.setText("请填入正数攻防及音符数，判定数合计不能超过总音符。")
             return
-        text = (
-            "即使零 BREAK 也会耗尽精神力"
-            if z["limit"] < 0
-            else f"生存上限   {z['limit']} 个 BREAK"
-        )
+        miss = self.fields[6].value()
+        if z["cap"] < 0:
+            text = (
+                "预计打不过。零 BREAK 仍会耗尽体力。"
+                if z["limit"] < 0
+                else "预计打不过。零 BREAK 时伤害仍不够。"
+            )
+        else:
+            result = "预计能赢" if miss <= z["cap"] else "预计打不过"
+            text = f"计入共鸣后{result}，最多可有 {z['cap']:,} 个 BREAK。"
+        text += f"\n预计伤害 {z['estimate']:,.0f}　对方防御 {self.fields[3].value():,}"
         text += "\n" + (
-            "按均匀共鸣估算，输出或生存不足"
-            if z["cap"] < 0
-            else f"兼顾击败对方，估计最多 {z['cap']} 个 BREAK"
-        )
-        text += f"\n预计输出 {z['estimate']:,.0f}  ·  不计共鸣 {z['base']:,.0f}"
-        text += "\n" + (
-            f"按均匀失误，约在第 {z['phase']} 段耗尽"
+            f"预计第 {z['phase']} 段体力耗尽"
             if z["phase"]
-            else f"预计剩余精神力 {z['left']:,.1f}"
+            else f"预计剩余体力 {z['left']:,.0f}"
         )
         self.result.setText(text)
 
@@ -1341,11 +1391,12 @@ class Studio(QMainWindow):
         search.textChanged.connect(narrow)
         button(
             r,
-            "清理预览",
+            "手动估算",
             lambda: self.preview_cleanup(
                 dialog, {k: int(table.item(i, 2).text()) for i, k in enumerate(keys)}
             ),
         )
+        button(r, "自动清理豆子", lambda: (dialog.accept(), self.open_cleanup()))
         button(r, "完成", dialog.accept)
         dialog.exec()
 
@@ -1409,6 +1460,111 @@ class Studio(QMainWindow):
                 return
         self.launch(mode, plan=plan)
 
+    def open_cleanup(self):
+        if self.busy:
+            return
+        if not self.file and not self.read():
+            return
+        file = Path(self.file)
+        try:
+            stock = read_stock(file)
+            done = frozenset(read_progress(file))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "无法读取库存", str(exc))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("自动清理豆子")
+        dialog.resize(670, 610)
+        v = layout(dialog, pad=20)
+        label(
+            v,
+            "在游戏里打开「配方 → 粒子」，清除筛选，退出批量选择。确认后切回游戏，助手会备份存档，再按清单自动勾选并删除。",
+            "tip",
+            True,
+        )
+        r = row(v)
+        label(r, "删除数量")
+        quantity = widget(r, spin(50, 9999))
+        quantity.setMinimum(1)
+        quantity.setSuffix(" 颗")
+        r.addStretch()
+        summary = label(r, "", "blue")
+        label(
+            v,
+            "优先删除效能低、余量多的普通豆。保留剩余精通用量，每种再留 10 颗。跳过特性豆、7/8 号和效能 ≥ 750 的豆子。",
+            "muted",
+            True,
+        )
+        table = widget(v, QTableWidget(0, 3), 1)
+        table.setHorizontalHeaderLabels(["颜色和形状", "效能", "删除颗数"])
+        table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        table.verticalHeader().hide()
+        table.setIconSize(QSize(40, 32))
+        table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        message = label(v, "", "muted", True)
+        r = row(v)
+        back = button(r, "取消", dialog.reject)
+        back.setDefault(True)
+        r.addStretch()
+        adjust = button(r, "", lambda: quantity.setValue(sum(t[2] for t in picks)))
+        confirm = button(r, "", dialog.accept, "start")
+        for b in (adjust, confirm):
+            b.setAutoDefault(False)
+        picks = ()
+
+        def refresh():
+            nonlocal picks
+            picks = pick_stacks(stock, set(TASKS) - done, quantity.value())
+            n = sum(t[2] for t in picks)
+            exact = n == quantity.value()
+            total = sum(stock.counts.values())
+            summary.setText(f"{len(picks)} 组　库存 {total:,} → {total - n:,}")
+            table.setRowCount(len(picks))
+            for i, (key, value, count, _) in enumerate(picks):
+                table.setRowHeight(i, 39)
+                table.setItem(
+                    i,
+                    0,
+                    QTableWidgetItem(tile_icon(key), f"{NAMES[key[0]]}色 {key[1]} 号"),
+                )
+                table.setItem(i, 1, QTableWidgetItem(str(value)))
+                table.setItem(i, 2, QTableWidgetItem(str(count)))
+            message.setText(
+                "每种颜色只检查效能升序的前 6 行。切回游戏后请勿移动鼠标，切出游戏可停止。"
+                if exact
+                else "游戏只能整组删除。当前可核对的豆子凑不齐所选数量，请调整。"
+            )
+            adjust.setText(f"改为 {n} 颗")
+            adjust.setVisible(bool(n and not exact))
+            confirm.setText(f"确认删除 {quantity.value()} 颗")
+            confirm.setEnabled(exact)
+
+        quantity.valueChanged.connect(refresh)
+        refresh()
+        if dialog.exec() and picks and sum(t[2] for t in picks) == quantity.value():
+            self.tab(0)
+            self.launch("自动清理", file=file, plan=(stock, done, picks))
+
+    def clean_from_hud(self, frame, rows):
+        panel = self.guide.panel
+        if self.busy or self.closing or frame is not panel.frame:
+            return
+        if (
+            not self.file
+            or not panel.stock
+            or frame.scene != "粒子"
+            or not self.guide.foreground()
+        ):
+            panel.clean_result = "请打开游戏「配方 → 粒子」，再核对库存。"
+            panel.render()
+            return
+        self.launch(
+            "小窗清理",
+            file=self.file,
+            plan=(panel.stock, panel.done, rows),
+            request=frame,
+        )
+
     def place_from_hud(self, frame):
         panel = self.guide.panel
         if self.busy or self.closing or frame is not panel.frame:
@@ -1447,7 +1603,9 @@ class Studio(QMainWindow):
         self.stop.clear()
         self.overlaybtn.setEnabled(False)
         self.hudstate.setText(
-            "正在按小窗里的方案摆放，点「停止摆放」可中止。"
+            "正在清理库存，点「停止清理」可中止。"
+            if mode == "小窗清理"
+            else "正在按小窗里的方案摆放，点「停止摆放」可中止。"
             if request is not None
             else "自动任务期间暂停小窗，结束后自动恢复。"
         )
@@ -1467,11 +1625,18 @@ class Studio(QMainWindow):
         if request is not None:
             high = False
             self.guide.begin(self.stop)
-            self.guide.present(Frame("正在摆放", request.bounds, scene="自动摆放"))
+            scene = "自动清理" if mode == "小窗清理" else "自动摆放"
+            self.guide.present(Frame(scene, request.bounds, scene=scene))
 
         def work():
             result = None
             try:
+                if mode == "小窗清理":
+                    player = Cleaner(self.stop, self.message.emit)
+                    result = player.execute(
+                        file, self.workspace.parent / "backups", *plan, request.bounds
+                    )
+                    return
                 if request is not None:
                     player = QueuePlayer(self.stop, self.message.emit)
                     for _ in range(2):
@@ -1491,7 +1656,11 @@ class Studio(QMainWindow):
                     player.run(i, plan, TASKS[key]["center"], False, False)
                     result = "已摆完，核对好后再点「制成」。"
                     return
-                self.message.emit(f"{mode}已就绪，等待切到游戏对应界面，Esc 取消")
+                self.message.emit(
+                    "请在 60 秒内切回游戏「配方 → 粒子」页，切出游戏可中止。"
+                    if mode == "自动清理"
+                    else f"{mode}已就绪，等待切到游戏对应界面，Esc 取消"
+                )
                 end = time.monotonic() + 60
                 last = None
                 while True:
@@ -1502,31 +1671,45 @@ class Studio(QMainWindow):
                         raise InterruptedError("已停止")
                     if time.monotonic() > end:
                         raise InterruptedError(
-                            "未等到游戏目标界面，请检查配方页或制成面板"
+                            "未等到粒子页，请打开「配方 → 粒子」。"
+                            if mode == "自动清理"
+                            else "未等到游戏目标界面，请检查配方页或制成面板"
                         )
                     try:
-                        player = QueuePlayer(self.stop, self.message.emit)
+                        player = (Cleaner if mode == "自动清理" else QueuePlayer)(
+                            self.stop, self.message.emit
+                        )
                         im = player.capture()
                         expected = (
                             ("配方", "大卡片")
                             if mode in ("队列", "制成")
                             else ("棋盘",)
                         )
-                        screen = next((s for s in expected if matches(im, s)), None)
+                        screen = (
+                            ("粒子" if inventory_page(im) else None)
+                            if mode == "自动清理"
+                            else next((s for s in expected if matches(im, s)), None)
+                        )
                         state = (player.h, player.bounds, screen) if screen else None
                     except (OSError, ValueError):
                         state = None
                     if state is not None and state == last:
                         break
                     last = state
-                if mode == "队列":
+                if mode == "自动清理":
+                    result = player.execute(
+                        file, self.workspace.parent / "backups", *plan, player.bounds
+                    )
+                elif mode == "队列":
                     player.execute(keys, file)
                 elif mode == "制成":
                     player.craft_one(key, plan, high)
                 else:
                     player.run(i, plan, TASKS[key]["center"], high, mode == "检查")
             except (OSError, ValueError, RuntimeError, ctypes.ArgumentError) as ex:
-                if request is not None:
+                if mode in ("小窗清理", "自动清理"):
+                    result = str(ex)
+                elif request is not None:
                     result = "已停止摆放。" if self.stop.is_set() else str(ex)
                 else:
                     self.message.emit("中止   " + str(ex))
@@ -1629,7 +1812,7 @@ class Studio(QMainWindow):
             and self.last_reading is not None
         ):
             self.last_reading = None
-            self.live_result.setText("等上下两组攻防都显示出来，再判断能不能赢。")
+            self.live_result.setText("正在读取配卡页，请保持双方总攻防可见。")
             self.baseline.clear()
             for field in self.fields:
                 field.setValue(0)
@@ -1657,14 +1840,22 @@ class Studio(QMainWindow):
             and self.source.currentIndex() == 0
         ):
             self.select(frame.key)
-        self.hudstate.setText(frame.text + "    ·    拖动标题栏移动，点小窗切换功能")
+        self.hudstate.setText(frame.text)
         self.guide.present(frame)
 
     def end(self, result):
-        from_panel = self.mode == "小窗摆放"
+        from_panel = self.mode in ("小窗摆放", "小窗清理")
+        if self.mode == "自动清理":
+            self.sync_stock(True)
+            self.guide.panel.clean_result = result or "清理中断，请核对游戏库存。"
         if from_panel:
             self.guide.finish()
-            self.guide.panel.notice = result or "已停止，请核对棋盘。"
+            if self.mode == "小窗清理":
+                self.sync_stock(True)
+                self.guide.panel.clean_result = result or "清理中断，请核对游戏库存。"
+                self.guide.panel.select("库存")
+            else:
+                self.guide.panel.notice = result or "已停止，请核对棋盘。"
         self.mode = ""
         self.hudselect.setEnabled(True)
         self.source.setEnabled(True)
@@ -1687,7 +1878,7 @@ class Studio(QMainWindow):
             self.rebuild()
             self.render()
 
-        if from_panel and not self.closing and self.hud_enabled:
+        if not self.closing and self.hud_enabled:
             self.start_hud()
 
     def cancel(self):

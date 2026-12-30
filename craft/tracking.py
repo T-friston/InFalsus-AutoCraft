@@ -9,6 +9,7 @@ import numpy as np
 from PIL import ImageChops, ImageStat
 
 from .automatic import matches
+from .binview import inventory_page
 from .desktop import Player
 from .encounter import Loadout, analyze, is_loadout, playing, song_screen
 from .model import (
@@ -235,6 +236,8 @@ class Tracker:
         self.refresh()
         if not matches(im, "棋盘"):
             self.previous = self.last = None
+            if inventory_page(im):
+                return Frame("粒子库存", bounds, scene="粒子")
             if matches(im, "配方") or matches(im, "大卡片"):
                 key = self.recommended if self.follow else self.key
                 return Frame(

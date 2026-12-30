@@ -45,6 +45,66 @@ class Stock:
         return cleanup(plain, materials(keys), quantity, keep)
 
 
+# 每色第一屏的前六行无遮挡。游戏以整格为单位删除。
+VISIBLE = 48
+
+
+def ordered(stock, color):
+    return sorted(
+        (r for r in stock.rows if r[0][0] == color), key=lambda r: (r[1], r[0])
+    )
+
+
+def pick_stacks(stock, keys, quantity, keep=10):
+    """在每种豆子的可用余量内凑整组。先取最低效能，数量绝不向上取整。"""
+    if not 1 <= quantity <= 9999 or keep < 0:
+        return ()
+    reserve = materials(keys)
+    spare = Counter()
+    copies = Counter(row[:2] for row in stock.rows)
+    for k, _, n, special in stock.rows:
+        if not special:
+            spare[k] += n
+    for k in spare:
+        spare[k] -= reserve[k] + keep
+    options = []
+    for c in COLORS:
+        for row in ordered(stock, c)[:VISIBLE]:
+            k, v, n, special = row
+            if (
+                not special
+                and k[1] in "123456"
+                and v < 750
+                and copies[k, v] == 1
+                and n <= min(spare[k], quantity)
+            ):
+                options.append(row)
+    options.sort(key=lambda r: (r[1], -spare[r[0]], r[0]))
+    # 低效能项对应高位。每个数量只记录按上述顺序最优的一组。
+    groups = {}
+    for i, row in enumerate(options):
+        k, _, n, _ = row
+        choices = groups.setdefault(k, {0: 0})
+        bit = 1 << (len(options) - i - 1)
+        for count, mask in tuple(choices.items()):
+            if count + n <= min(quantity, spare[k]):
+                choices[count + n] = max(choices.get(count + n, 0), mask | bit)
+    feasible = {0: 0}
+    for choices in groups.values():
+        updated = dict(feasible)
+        for add, group in choices.items():
+            if not add:
+                continue
+            for base, mask in feasible.items():
+                if add + base <= quantity:
+                    updated[add + base] = max(updated.get(add + base, 0), mask | group)
+        feasible = updated
+    chosen = feasible[max(feasible)]
+    return tuple(
+        row for i, row in enumerate(options) if chosen & (1 << (len(options) - i - 1))
+    )
+
+
 def parse_stock(data):
     if len(data) > 32_000_000:
         raise ValueError("存档过大")

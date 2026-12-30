@@ -102,10 +102,45 @@ def advice(v, near_pct=0, break_pct=10):
         stat = "防御" if z.limit <= strike else "攻击"
         title, action = "能赢，但容易翻车", f"建议换一张{stat}更高的卡。"
     elif z.misses * 5 < n:
-        title, action = "预计能赢", "可以先用这套，尽量少漏键。"
+        title, action = "预计能赢", "可保留当前配卡。"
     else:
-        title, action = "预计轻松获胜", "不用换卡，正常发挥就好。"
+        title, action = "预计轻松获胜", "不用换卡。"
     return Advice(title, grade(strike), grade(z.limit), action, attack, defense)
+
+
+def battle_lines(v, near_pct=0):
+    """两项条件要同时达到。基础分只决定伤害，能否存活还要看 BREAK。"""
+    z = forecast(v, near_pct)
+    if z.misses >= 0:
+        result = "预计能赢" if z.misses * 20 >= z.notes else "能赢，容错低"
+        limit = (
+            f"BREAK ≤ {z.misses:,} 个 / 共 {z.notes:,} 个音符"
+            if v.notes
+            else f"BREAK 占比 ≤ {z.misses / 100:.2f}%"
+        )
+    else:
+        result = "预计打不过"
+        if z.limit < 0:
+            limit = f"零 BREAK 仍差 {v.enemy_attack + 1 - v.defense:,} 防御"
+        else:
+            limit = (
+                f"零 BREAK 时至少要 {z.score:,} 基础分"
+                if z.output <= 1
+                else "满分仍需技能或共鸣补伤害"
+            )
+    if z.output > 1:
+        score = f"满分还差 {v.enemy_defense - v.attack:,} 攻击"
+        if z.limit >= 0:
+            limit = (
+                f"仅看生存，BREAK ≤ {z.limit:,} 个"
+                if v.notes
+                else f"仅看生存，BREAK 占比 ≤ {z.limit / 100:.2f}%"
+            )
+    elif z.misses < 0 and z.limit >= 0:
+        score = f"{near_pct}% NEAR 最多得 {100_000_000 - math.ceil(50_000_000 * math.ceil(z.notes * near_pct / 100) / z.notes):,} 分"
+    else:
+        score = f"击败对手需基础分 ≥ {z.score:,}"
+    return result, score, limit
 
 
 def recommend(v, a):
@@ -113,7 +148,7 @@ def recommend(v, a):
     lack_atk = max(0, a.target_attack - v.attack)
     lack_def = max(0, a.target_defense - v.defense)
     if not (lack_atk or lack_def):
-        return "保留这套就好，攻防都够。"
+        return "保留这套配卡"
     if lack_atk and lack_def:
         return "先补防御，再补攻击。优先换攻防都低的卡。"
     stat, idx = ("攻击", 0) if lack_atk else ("防御", 1)
